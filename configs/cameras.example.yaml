@@ -1,0 +1,64 @@
+# cameras.example.yaml
+# Copy to cameras.yaml and edit for your setup.
+# Add or remove camera entries freely — agents are spawned automatically per entry.
+# camera.yaml is git-ignored if it contains real sources; this example is committed.
+
+cameras:
+  - id: "cam_front_door"
+    source: "data/videos/sample_front.mp4"   # file path, or rtsp://..., or 0 for webcam
+    location: "Front door"
+    night_hours: {start: "22:00", end: "06:00"}  # local time; used by night-presence rule
+
+    # Zones: list of named polygons (pixel coords, top-left origin).
+    # Used by the behavior rule engine (task 4).
+    zones:
+      - name: "entry_door"
+        type: "door"           # door | restricted | public
+        polygon: [[100, 200], [200, 200], [200, 400], [100, 400]]
+      - name: "driveway"
+        type: "public"
+        polygon: [[0, 300], [400, 300], [400, 600], [0, 600]]
+
+    # Trip-wires: directed lines for entry/exit counting (task 4).
+    lines:
+      - name: "perimeter"
+        points: [[0, 350], [640, 350]]
+        direction: "top_to_bottom"   # crossing this direction = entering
+
+    # Neighbors: cameras that share field-of-view or are physically adjacent.
+    # transit_seconds: expected travel time between cameras (used by coordinator).
+    # Omit neighbors entirely if topology is unknown — coordinator falls back to fully-connected.
+    neighbors:
+      - id: "cam_back_door"
+        transit_seconds: 15
+
+  - id: "cam_back_door"
+    source: "data/videos/sample_back.mp4"
+    location: "Back door"
+    night_hours: {start: "22:00", end: "06:00"}
+    zones:
+      - name: "back_entry"
+        type: "door"
+        polygon: [[50, 100], [300, 100], [300, 400], [50, 400]]
+    lines: []
+    neighbors:
+      - id: "cam_front_door"
+        transit_seconds: 15
+      - id: "cam_garden"
+        transit_seconds: 8
+
+  - id: "cam_garden"
+    source: "data/videos/sample_garden.mp4"
+    location: "Garden / side wall"
+    night_hours: {start: "21:00", end: "06:00"}
+    zones:
+      - name: "wall_top"
+        type: "restricted"
+        polygon: [[0, 0], [640, 0], [640, 80], [0, 80]]
+    lines:
+      - name: "wall_line"
+        points: [[0, 80], [640, 80]]
+        direction: "top_to_bottom"
+    neighbors:
+      - id: "cam_back_door"
+        transit_seconds: 8

@@ -1,0 +1,44 @@
+# system.example.yaml
+# Copy to system.yaml and edit. system.yaml is git-ignored if it has real paths.
+
+system:
+  # Processing frame rate target (frames per second per camera).
+  # Keep low on CPU — motion gating means most frames are skipped anyway.
+  target_fps: 5
+
+  # Message bus: "asyncio" (in-process) | future: "mqtt" | "redis"
+  message_bus: "asyncio"
+
+  # Clock mode: "real" for live use | "simulated" for deterministic replay/tests
+  clock_mode: "real"
+
+  # Logging level: DEBUG | INFO | WARNING | ERROR
+  log_level: "INFO"
+
+logging:
+  # Structured logging: adds camera_id to every log record from camera agents
+  format: "%(asctime)s [%(levelname)s] %(name)s camera=%(camera_id)s | %(message)s"
+  datefmt: "%Y-%m-%dT%H:%M:%S"
+
+coordinator:
+  # How long (seconds) to wait before considering a camera offline
+  camera_timeout_seconds: 30
+
+  # Maximum age (seconds) of an event before it can no longer be linked into an open incident
+  incident_link_window_seconds: 120
+
+  # Severity weights for ranking incidents (higher = more severe)
+  severity_weights:
+    wall_climb: 1.0
+    entry_wrong_route: 0.9
+    night_presence: 0.7
+    loitering: 0.5
+    normality_anomaly: 0.6
+    camera_offline: 0.8
+
+vlm:
+  # VLM verification is optional and async — never on the detection hot-path.
+  enabled: false
+  backend: "none"      # "none" | "local" (small model) | "openai" | "google"
+  model: ""            # e.g. "gpt-4o-mini" or local model path
+  clip_seconds: 5      # how many seconds of video to send for verification
