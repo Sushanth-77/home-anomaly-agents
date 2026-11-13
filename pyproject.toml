@@ -49,14 +49,14 @@ select = [
     "N",   # pep8-naming
 ]
 ignore = [
-    "ANN101",  # missing type for 'self' — too noisy
+    "ANN101",  # missing type for 'self' — removed in newer ruff but kept for pre-commit compat
     "ANN102",  # missing type for 'cls'
     "ANN401",  # disallow Any — too strict for early dev
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["ANN"]   # don't require annotations in tests
-"scripts/**" = ["ANN"] # or in scripts
+"tests/**" = ["ANN", "B017"]  # no annotations in tests; allow broad raises
+"scripts/**" = ["ANN"]       # no annotations in scripts
 
 [tool.ruff.format]
 quote-style = "double"
