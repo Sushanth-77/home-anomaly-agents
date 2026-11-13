@@ -1,0 +1,73 @@
+# ── Python ──────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+*.egg
+dist/
+build/
+.eggs/
+
+# ── Virtual environments ─────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ── uv ──────────────────────────────────────────────────────────────────────
+# uv.lock IS committed (reproducible installs); .venv is not.
+
+# ── Tooling caches ───────────────────────────────────────────────────────────
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ── Video / image footage  (NEVER commit real home footage) ──────────────────
+*.mp4
+*.avi
+*.mkv
+*.mov
+*.webm
+*.jpg
+*.jpeg
+*.png
+*.bmp
+# Exception: keep example/test images if any are tiny synthetic ones
+# (add them with: git add -f path/to/file.png)
+
+# ── ML model weights ─────────────────────────────────────────────────────────
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.bin
+*.safetensors
+
+# ── Data and models directories (see README inside each) ─────────────────────
+data/*
+!data/.gitkeep
+!data/README.md
+models/*
+!models/.gitkeep
+!models/README.md
+
+# ── Secrets ──────────────────────────────────────────────────────────────────
+.env
+*.env.local
+
+# ── Notebook outputs ─────────────────────────────────────────────────────────
+notebooks/**/.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# ── IDE / OS ─────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ── AGENTS.md is intentionally NOT committed (project context for AI only) ───
+AGENTS.md
