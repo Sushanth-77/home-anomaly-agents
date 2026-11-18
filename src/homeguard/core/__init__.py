@@ -1,4 +1,4 @@
-"""homeguard.core — schemas, config models, clock, and message bus."""
+"""homeguard.core — schemas, config models, loader, clock, and message bus."""
 
 from homeguard.core.config import (
     CameraConfig,
@@ -11,7 +11,12 @@ from homeguard.core.config import (
     VlmConfig,
     Zone,
 )
+from homeguard.core.loader import load_cameras_config, load_system_config
 from homeguard.core.schemas import (
+    SEVERITY_CRITICAL,
+    SEVERITY_HIGH,
+    SEVERITY_LOW,
+    SEVERITY_MEDIUM,
     BoundingBox,
     Envelope,
     Event,
@@ -19,7 +24,7 @@ from homeguard.core.schemas import (
     Evidence,
     Incident,
     IncidentState,
-    Severity,
+    utc_now,
 )
 
 __all__ = [
@@ -30,8 +35,13 @@ __all__ = [
     "Evidence",
     "Incident",
     "IncidentState",
-    "Severity",
     "Envelope",
+    "utc_now",
+    # severity constants
+    "SEVERITY_LOW",
+    "SEVERITY_MEDIUM",
+    "SEVERITY_HIGH",
+    "SEVERITY_CRITICAL",
     # config
     "CameraConfig",
     "CamerasConfig",
@@ -42,4 +52,7 @@ __all__ = [
     "TripLine",
     "VlmConfig",
     "Zone",
+    # loader
+    "load_cameras_config",
+    "load_system_config",
 ]

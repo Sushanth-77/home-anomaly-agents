@@ -4,37 +4,56 @@ Pydantic v2 config models for cameras.yaml and system.yaml.
 Design rationale:
 - Parsing YAML into typed models catches config errors at startup, not at runtime.
 - Camera count is arbitrary — CamerasConfig holds a plain list.
-- Polygon / line definitions live here so the rule engine (task 4) can consume
-  them without knowing about YAML at all.
-- Validation is strict enough to catch common mistakes (empty ids, bad times)
-  but not so strict that it blocks experimentation.
+- All geometry (zone polygons, trip-wire lines) uses normalised coordinates [0, 1]
+  relative to frame width/height. This makes configs resolution-independent —
+  a camera running at 1080p and one downscaled to 320×240 share the same config.
+- Validation is strict enough to catch common mistakes (empty ids, bad times,
+  self-referencing neighbors, missing neighbor ids) but not so strict that it
+  blocks experimentation.
 """
 
 from __future__ import annotations
 
 import re
+from datetime import time
 from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Geometry primitives (used by zones and trip-wires)
 # ---------------------------------------------------------------------------
 
-Point = Annotated[list[float], Field(min_length=2, max_length=2)]
-"""A 2-D pixel coordinate [x, y]."""
+
+def _normalised(v: list[float]) -> list[float]:
+    """Validate that a 2-D point uses normalised [0, 1] coordinates.
+
+    Why normalised? Cameras have different resolutions and frames are downscaled
+    for CPU speed. Normalised coords work identically regardless of resolution.
+    """
+    for coord in v:
+        if not (0.0 <= coord <= 1.0):
+            raise ValueError(
+                f"coordinate {coord:.4f} is out of range [0, 1]. "
+                "Zone and line coordinates must be normalised (divide pixel "
+                "values by frame width/height)."
+            )
+    return v
 
 
-class ZoneType(str):
-    """Allowed zone type strings (kept as plain str for YAML friendliness)."""
+Point = Annotated[list[float], Field(min_length=2, max_length=2), AfterValidator(_normalised)]
+"""A 2-D point in normalised frame coordinates [x, y] where x, y ∈ [0, 1].
 
-    DOOR = "door"
-    RESTRICTED = "restricted"
-    PUBLIC = "public"
+(0, 0) is top-left; (1, 1) is bottom-right.
+Convert from pixels: x_norm = x_px / frame_width, y_norm = y_px / frame_height.
+"""
 
 
 class Zone(BaseModel):
-    """A named polygon region within the camera frame."""
+    """A named polygon region within the camera frame.
+
+    All polygon vertices must be in normalised coordinates.
+    """
 
     name: str
     type: str = "public"  # door | restricted | public
@@ -50,7 +69,10 @@ class Zone(BaseModel):
 
 
 class TripLine(BaseModel):
-    """A directed line for entry/exit counting."""
+    """A directed line for entry/exit counting.
+
+    Both endpoints must be in normalised coordinates.
+    """
 
     name: str
     points: list[Point] = Field(min_length=2, max_length=2)  # exactly 2 endpoints
@@ -65,12 +87,13 @@ _TIME_RE = re.compile(r"^\d{2}:\d{2}$")
 
 
 class NightHours(BaseModel):
-    """Time window (HH:MM) during which night-presence rules apply.
+    """Time window (HH:MM local time) during which night-presence rules apply.
 
     start and end are local-time strings, not aware datetimes.
-    The clock implementation is responsible for time-zone handling.
-    start > end is allowed and means the window wraps midnight
-    (e.g. 22:00 → 06:00).
+    start > end is explicitly supported and means the window wraps midnight
+    (e.g. start=22:00, end=06:00 → night from 10 PM to 6 AM).
+
+    Use is_night(t) to test membership — do not compare strings directly.
     """
 
     start: str  # "HH:MM"
@@ -86,6 +109,23 @@ class NightHours(BaseModel):
         if not (0 <= hour <= 23 and 0 <= minute <= 59):
             raise ValueError(f"time out of range: '{v}'")
         return v
+
+    def is_night(self, t: time) -> bool:
+        """Return True if local time t falls within the night window.
+
+        Handles midnight-crossing windows (e.g. 22:00 → 06:00):
+          - Non-wrapping  (e.g. 00:00 → 06:00): start <= t <= end
+          - Wrapping midnight (e.g. 22:00 → 06:00): t >= start OR t <= end
+        """
+        sh, sm = map(int, self.start.split(":"))
+        eh, em = map(int, self.end.split(":"))
+        start_t = time(sh, sm)
+        end_t = time(eh, em)
+        if start_t <= end_t:
+            # Window does not cross midnight (e.g. 00:00 → 06:00)
+            return start_t <= t <= end_t
+        # Window crosses midnight (e.g. 22:00 → 06:00)
+        return t >= start_t or t <= end_t
 
 
 # ---------------------------------------------------------------------------
@@ -141,19 +181,41 @@ class CameraConfig(BaseModel):
 class CamerasConfig(BaseModel):
     """Root model for cameras.yaml.
 
-    Validates that camera ids are unique across the whole config file.
+    Validates that:
+    - Camera ids are unique.
+    - No camera lists itself as a neighbor (self-loop in the graph).
+    - Every neighbor id refers to a camera that exists in this config.
+      (Catches typos early; a missing camera would otherwise fail silently.)
     """
 
     cameras: list[CameraConfig] = Field(min_length=1)
 
     @model_validator(mode="after")
-    def unique_camera_ids(self) -> CamerasConfig:
-        """Duplicate camera ids would cause silent data corruption in the bus."""
+    def validate_camera_graph(self) -> CamerasConfig:
+        """Validate uniqueness and neighbor references."""
         ids = [c.id for c in self.cameras]
-        if len(ids) != len(set(ids)):
+        id_set = set(ids)
+
+        # 1. Duplicate id check
+        if len(ids) != len(id_set):
             seen: set[str] = set()
             dupes = [i for i in ids if i in seen or seen.add(i)]  # type: ignore[func-returns-value]
             raise ValueError(f"duplicate camera ids: {dupes}")
+
+        # 2. Neighbor validation
+        for cam in self.cameras:
+            for nb in cam.neighbors:
+                if nb.id == cam.id:
+                    raise ValueError(
+                        f"camera '{cam.id}' lists itself as a neighbor — "
+                        "self-loops are not allowed in the camera graph."
+                    )
+                if nb.id not in id_set:
+                    raise ValueError(
+                        f"camera '{cam.id}' has neighbor '{nb.id}' which does not "
+                        "exist in this config. Add the camera or fix the typo."
+                    )
+
         return self
 
 

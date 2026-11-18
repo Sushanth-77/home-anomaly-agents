@@ -13,7 +13,10 @@ dependencies = [
     "opencv-python-headless>=4.8",
 ]
 
-[project.optional-dependencies]
+# Dev dependencies are in [dependency-groups] (PEP 735) so that
+# plain `uv sync` on a fresh clone installs them automatically.
+# No need for `uv sync --extra dev`.
+[dependency-groups]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
@@ -68,18 +71,22 @@ indent-style = "space"
 # ---------------------------------------------------------------------------
 [tool.mypy]
 python_version = "3.11"
-strict = false          # not strict yet — will tighten per module as we go
+strict = false                 # not strict yet — will tighten per module as we go
 warn_return_any = true
 warn_unused_ignores = true
 disallow_untyped_defs = true
 ignore_missing_imports = true  # avoids noise for libs without stubs
 mypy_path = "src"
+# Run mypy over all source and tests (not just core/):
+# uv run mypy src/ tests/
+explicit_package_bases = true
 
 # ---------------------------------------------------------------------------
 # Pytest
 # ---------------------------------------------------------------------------
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-asyncio_mode = "auto"   # pytest-asyncio: auto-detect async test functions
+asyncio_mode = "auto"                       # pytest-asyncio: auto-detect async tests
+asyncio_default_fixture_loop_scope = "function"  # suppress deprecation warning
 log_cli = true
 log_cli_level = "INFO"

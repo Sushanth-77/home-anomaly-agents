@@ -1,33 +1,32 @@
 # cameras.example.yaml
 # Copy to cameras.yaml and edit for your setup.
 # Add or remove camera entries freely — agents are spawned automatically per entry.
-# camera.yaml is git-ignored if it contains real sources; this example is committed.
+#
+# IMPORTANT: All polygon and line coordinates are NORMALISED to [0, 1].
+#   x_norm = x_pixels / frame_width
+#   y_norm = y_pixels / frame_height
+# This makes configs resolution-independent (1080p and 320×240 share the same file).
 
 cameras:
   - id: "cam_front_door"
-    source: "data/videos/sample_front.mp4"   # file path, or rtsp://..., or 0 for webcam
+    source: "data/videos/sample_front.mp4"   # file path, rtsp://..., or "0" for webcam
     location: "Front door"
-    night_hours: {start: "22:00", end: "06:00"}  # local time; used by night-presence rule
+    night_hours: {start: "22:00", end: "06:00"}  # local time; wraps midnight correctly
 
-    # Zones: list of named polygons (pixel coords, top-left origin).
-    # Used by the behavior rule engine (task 4).
     zones:
       - name: "entry_door"
         type: "door"           # door | restricted | public
-        polygon: [[100, 200], [200, 200], [200, 400], [100, 400]]
+        # Normalised polygon vertices (x, y) ∈ [0,1]
+        polygon: [[0.15, 0.30], [0.35, 0.30], [0.35, 0.65], [0.15, 0.65]]
       - name: "driveway"
         type: "public"
-        polygon: [[0, 300], [400, 300], [400, 600], [0, 600]]
+        polygon: [[0.00, 0.45], [0.70, 0.45], [0.70, 1.00], [0.00, 1.00]]
 
-    # Trip-wires: directed lines for entry/exit counting (task 4).
     lines:
       - name: "perimeter"
-        points: [[0, 350], [640, 350]]
-        direction: "top_to_bottom"   # crossing this direction = entering
+        points: [[0.00, 0.55], [1.00, 0.55]]  # horizontal line at 55% height
+        direction: "top_to_bottom"             # crossing this direction = entering
 
-    # Neighbors: cameras that share field-of-view or are physically adjacent.
-    # transit_seconds: expected travel time between cameras (used by coordinator).
-    # Omit neighbors entirely if topology is unknown — coordinator falls back to fully-connected.
     neighbors:
       - id: "cam_back_door"
         transit_seconds: 15
@@ -39,7 +38,7 @@ cameras:
     zones:
       - name: "back_entry"
         type: "door"
-        polygon: [[50, 100], [300, 100], [300, 400], [50, 400]]
+        polygon: [[0.08, 0.15], [0.50, 0.15], [0.50, 0.65], [0.08, 0.65]]
     lines: []
     neighbors:
       - id: "cam_front_door"
@@ -54,10 +53,11 @@ cameras:
     zones:
       - name: "wall_top"
         type: "restricted"
-        polygon: [[0, 0], [640, 0], [640, 80], [0, 80]]
+        # Top strip of frame (0–12% height) — above this = wall / outside
+        polygon: [[0.00, 0.00], [1.00, 0.00], [1.00, 0.12], [0.00, 0.12]]
     lines:
       - name: "wall_line"
-        points: [[0, 80], [640, 80]]
+        points: [[0.00, 0.12], [1.00, 0.12]]
         direction: "top_to_bottom"
     neighbors:
       - id: "cam_back_door"
