@@ -1,5 +1,6 @@
 """homeguard.core — schemas, config models, loader, clock, and message bus."""
 
+from homeguard.core.clock import Clock, RealClock, SimulatedClock
 from homeguard.core.config import (
     CameraConfig,
     CamerasConfig,
@@ -28,6 +29,10 @@ from homeguard.core.schemas import (
 )
 
 __all__ = [
+    # clock
+    "Clock",
+    "RealClock",
+    "SimulatedClock",
     # schemas
     "Event",
     "EventType",
