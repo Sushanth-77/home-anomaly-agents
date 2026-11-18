@@ -1,5 +1,6 @@
 """homeguard.core — schemas, config models, loader, clock, and message bus."""
 
+from homeguard.core.bus import AsyncMessageBus, Handler, MessageBus
 from homeguard.core.clock import Clock, RealClock, SimulatedClock
 from homeguard.core.config import (
     CameraConfig,
@@ -29,6 +30,10 @@ from homeguard.core.schemas import (
 )
 
 __all__ = [
+    # message bus
+    "MessageBus",
+    "AsyncMessageBus",
+    "Handler",
     # clock
     "Clock",
     "RealClock",
