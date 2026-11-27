@@ -21,18 +21,72 @@
 - [x] `docs/decisions.md` — 5 architectural decisions documented
 - [x] `AGENTS.md` saved locally (git-ignored)
 
-### In progress
-- [ ] Step 4: Core schemas — Event, Incident, Envelope, CameraConfig (pydantic v2)
-- [ ] Step 5: Clock abstraction — RealClock + SimulatedClock
-- [ ] Step 6: MessageBus — interface + asyncio implementation
-- [ ] Step 7: VideoSource — interface + file-based implementation
-- [ ] Step 8: BaseAgent, CameraAgent, CoordinatorAgent
-- [ ] Step 9: Tests
-- [ ] Step 10: scripts/run_demo.py vertical slice
+---
+
+## 2026-11-18 — Task 1: Core implementation (Steps 4–10)
+
+**Goal**: Complete the full runtime: schemas → clock → bus → video → agents → demo.
+
+### Steps completed
+- [x] **Step 4**: Core schemas + config models (pydantic v2)
+  - `Event`, `Incident`, `Envelope`, `BoundingBox`, `Evidence`
+  - `CameraConfig`, `CamerasConfig`, `NightHours`, `Zone`, `TripLine`, `Neighbor`
+  - `SystemConfig`, `CoordinatorConfig`, `VlmConfig`
+  - Loader: `load_cameras_config()`, `load_system_config()`
+  - Review fixes: normalised [0,1] coords, midnight-crossing `is_night()`, UTC datetimes, neighbor graph validation, `SEVERITY_*` constants
+  - Tests: 63 (commit `4737c68`)
+
+- [x] **Step 5**: Clock abstraction
+  - `Clock` (ABC), `RealClock`, `SimulatedClock` (thread-safe, advanceable)
+  - `SimulatedClock.advance(seconds=, minutes=, hours=, ...)` and `set_time()`
+  - Tests: 21 (commit `7b9cfd7`)
+
+- [x] **Step 6**: MessageBus
+  - `MessageBus` (ABC), `AsyncMessageBus` (asyncio, fnmatch topics, resilient dispatch)
+  - `Handler` type alias, idempotent subscribe/unsubscribe
+  - Tests: 20 (commit `44b463e`)
+
+- [x] **Step 7**: VideoSource
+  - `Frame` (frozen dataclass), `VideoSource` (ABC), `OpenCvVideoSource`
+  - `make_video_source()` factory (file / webcam / RTSP routing, loop override)
+  - Frame reading in executor thread; timestamps from injected Clock
+  - Tests: 21 (commit `3010882`)
+
+- [x] **Step 8**: Agents
+  - `BaseAgent` (ABC): start/stop lifecycle, asyncio Task, structured logging
+  - `CameraAgent`: VideoSource in thread executor → asyncio.Queue bridge; CAMERA_ONLINE/OFFLINE; `_on_frame()` hook
+  - `CoordinatorAgent`: subscribes to `events/*`; same-camera + cross-camera incident linking; ESCALATED state; incident GC; camera health monitor
+  - Tests: 19 (commit `c9e147f`)
+
+- [x] **Step 10**: `scripts/run_demo.py` — vertical slice demo
+  - Loads any N cameras from YAML (config-driven, not hardcoded)
+  - `_NullCameraAgent`: skips VideoCapture until real footage available
+  - `SimulatedEventInjector`: random events every 4 s to exercise coordinator
+  - Live incident summary table every 10 s with severity label + emoji
+  - Graceful SIGINT/SIGTERM shutdown
+  - Verified on 3-camera example: cross-camera linking, escalation (commit `190bbf5`)
+
+### Final state: Task 1 DONE ✅
+```
+ruff check .   → All checks passed
+mypy src/ tests/ → Success: no issues found in 25 source files
+pytest -q      → 144 passed in 2.62s
+uv run python scripts/run_demo.py --duration 22 --no-video → ✅
+```
 
 ### Notes
-- uv downloaded CPython 3.11.18 automatically — no manual Python install needed
-- opencv-python-headless chosen over opencv-python (no GUI deps — headless server friendly)
-- pre-commit ran on first commit and passed all checks cleanly
+- `call_soon_threadsafe()` is the key to safely feeding asyncio.Queue from a blocking thread
+- `SimulatedClock` has a `threading.Lock` because asyncio tasks can share it
+- Incident GC uses `started_at` as a proxy for last-event-at — Task 7 will improve this
+- `--no-video` is now the default since real footage recording starts in ~3 weeks
+
+---
+
+## Next: Task 2 — Perception pipeline
+- Person detection (YOLOv8-nano, CPU, 5-10 FPS)
+- Tracking (ByteTrack or Simple IoU tracker)
+- Pose estimation (optional, MoveNet Lightning)
+- Override `CameraAgent._on_frame()` to run detection → publish real events
+- Test on public surveillance dataset clips
 
 ---
