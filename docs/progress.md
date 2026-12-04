@@ -114,3 +114,24 @@ pytest -q         → 176 passed in 3.79s
 - Pose estimation remains optional/deferred; next up is Task 3 (zone annotation tool) and Task 4 (behavior rule engine).
 
 ---
+
+## 2026-12-04 — Task 3: Zone & Trip-Line Annotation Tool
+
+**Goal**: Provide a resolution-independent tool to click polygon zones and trip-lines on any camera frame and export validated `[0, 1]` YAML.
+
+### Completed
+- `src/homeguard/tools/zone_annotator.py`: `normalize_point()`, `denormalize_point()`, `build_zone()`, `build_trip_line()`, `format_camera_annotations_yaml()`, `update_camera_in_yaml()`, `grab_frame()`, `draw_annotations()`
+- `scripts/annotate_zones.py`: interactive OpenCV UI (`--source` or `--cameras` + `--camera-id`, `--write`, `--preview-only`)
+- `tests/test_zone_annotator.py`: 16 unit tests covering normalization, clamping, Pydantic validation, YAML round-trip, frame grabbing, and overlay rendering
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 33 source files
+pytest -q         → 192 passed in 3.68s
+```
+
+### Next: Task 4 — Behavior rule engine
+- Zone membership, dwell-time (loitering), trip-line crossing, wall-climb heuristic, night presence, wrong-route entry
+
+---
