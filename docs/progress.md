@@ -225,3 +225,24 @@ pytest -q         → 221 passed in 4.55s
 - Frame/event-level metrics (AUC, detection rate, detection delay, false alarms per camera per day) + deterministic replay harness
 
 ---
+
+## 2026-12-04 — Task 8: Evaluation Harness & Metrics
+
+**Goal**: Provide reproducible frame-, event-, and incident-level evaluation plus `FA/cam/day` soak-test metrics and deterministic replay.
+
+### Completed
+- `src/homeguard/eval/metrics.py`: `compute_roc_auc()`, `false_alarms_per_camera_per_day()`, `evaluate_events()`, `evaluate_incidents()`, `GroundTruthInterval`, `EventEvalResult`
+- `src/homeguard/eval/replay.py`: `ReplayHarness`, `ReplayReport` (replays any `Scenario` over `SimulatedClock` + `CoordinatorAgent` and measures wall-clock latency)
+- `tests/test_eval.py`: 10 tests covering ROC-AUC, `FA/cam/day`, detection delay, incident recall, 1/2/4/8-camera scaling replay, and benign soak test
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 44 source files
+pytest -q         → 231 passed in 4.75s
+```
+
+### Next: Task 9 — Recording protocol & annotation format
+- Document custom footage recording checklist, split-by-time protocol, and ground-truth JSON/YAML schema
+
+---
