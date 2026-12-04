@@ -157,3 +157,23 @@ pytest -q         → 201 passed in 3.68s
 - N virtual cameras with scripted multi-camera burglary sequences for coordinator testing
 
 ---
+
+## 2026-12-04 — Task 5: Scripted Multi-Camera Event Simulator
+
+**Goal**: Provide a deterministic, config-driven simulator for any `1..N` cameras to test multi-stage incidents end-to-end.
+
+### Completed
+- `src/homeguard/simulator/scenario.py`: `ScenarioStep`, `Scenario`, `build_burglary_scenario()`, `build_benign_traffic_scenario()`, and `EventSimulator` (advances `SimulatedClock` without sleeping or runs in `realtime` mode)
+- `tests/test_simulator.py`: 6 unit + end-to-end tests covering 1/3/4/5-camera topologies, chronological sorting, `CoordinatorAgent` cross-camera linking & escalation, and benign traffic filtering
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 38 source files
+pytest -q         → 207 passed in 3.93s
+```
+
+### Next: Task 6 — Contrastive normality model
+- Frozen encoder + contrastive head + time-of-day-conditioned memory bank
+
+---
