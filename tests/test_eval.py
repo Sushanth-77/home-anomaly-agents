@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
+import yaml
+from pydantic import ValidationError
 
 from homeguard.core.config import CameraConfig, Neighbor
 from homeguard.core.schemas import Event, EventType, Incident
@@ -15,6 +19,7 @@ from homeguard.eval import (
     evaluate_events,
     evaluate_incidents,
     false_alarms_per_camera_per_day,
+    load_ground_truth,
 )
 from homeguard.simulator import build_benign_traffic_scenario, build_burglary_scenario
 
@@ -130,3 +135,55 @@ class TestReplayHarness:
         )
         assert report.event_metrics.false_alarms_per_camera_per_day == 0.0
         assert report.incidents == []
+
+
+class TestAnnotationLoader:
+    def test_load_ground_truth_yaml_and_json(self, tmp_path: Path) -> None:
+        payload = {
+            "events": [
+                {
+                    "start": "2026-12-10T23:05:00Z",
+                    "end": "2026-12-10T23:05:25Z",
+                    "camera_id": "cam_00",
+                    "label": "loitering",
+                }
+            ],
+            "incidents": [
+                {
+                    "start": "2026-12-10T23:05:00Z",
+                    "end": "2026-12-10T23:06:10Z",
+                    "label": "staged_burglary",
+                }
+            ],
+        }
+        yaml_file = tmp_path / "ann.yaml"
+        yaml_file.write_text(yaml.safe_dump(payload))
+        json_file = tmp_path / "ann.json"
+        json_file.write_text(json.dumps(payload))
+
+        for path in (yaml_file, json_file):
+            ev_gt, inc_gt = load_ground_truth(path)
+            assert len(ev_gt) == 1
+            assert ev_gt[0].camera_id == "cam_00"
+            assert ev_gt[0].start.tzinfo is not None
+            assert len(inc_gt) == 1
+            assert inc_gt[0].label == "staged_burglary"
+
+    def test_rejects_naive_or_reversed_timestamps(self, tmp_path: Path) -> None:
+        bad_naive = tmp_path / "naive.yaml"
+        bad_naive.write_text(
+            yaml.safe_dump(
+                {"events": [{"start": "2026-12-10T23:05:00", "end": "2026-12-10T23:05:10"}]}
+            )
+        )
+        with pytest.raises(ValidationError):
+            load_ground_truth(bad_naive)
+
+        bad_order = tmp_path / "order.yaml"
+        bad_order.write_text(
+            yaml.safe_dump(
+                {"events": [{"start": "2026-12-10T23:05:20Z", "end": "2026-12-10T23:05:10Z"}]}
+            )
+        )
+        with pytest.raises(ValidationError):
+            load_ground_truth(bad_order)

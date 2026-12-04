@@ -246,3 +246,24 @@ pytest -q         → 231 passed in 4.75s
 - Document custom footage recording checklist, split-by-time protocol, and ground-truth JSON/YAML schema
 
 ---
+
+## 2026-12-04 — Task 9: Recording Protocol & Ground-Truth Annotation Format
+
+**Goal**: Define the custom footage recording protocol, chronological split discipline, and validated ground-truth annotation loader.
+
+### Completed
+- `docs/recording_protocol.md`: privacy rules, camera setup checklist, day/night calibration + soak + staged abnormal recording plan, chronological split & threshold-freeze protocol, and YAML/JSON schema
+- `src/homeguard/eval/annotations.py`: `AnnotationEntry`, `AnnotationFile`, `load_ground_truth()` (YAML/JSON loader with UTC-aware validation)
+- `tests/test_eval.py`: tests for YAML/JSON loading, naive timestamp rejection, and reversed interval rejection
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 45 source files
+pytest -q         → 233 passed in 4.78s
+```
+
+### Next: Later milestones
+- VLM verifier (async, configurable local/cloud backend), cross-camera re-ID, scaling experiments, and dashboard
+
+---

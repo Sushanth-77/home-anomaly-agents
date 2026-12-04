@@ -1,5 +1,6 @@
 """homeguard.eval — evaluation metrics and deterministic replay harness."""
 
+from homeguard.eval.annotations import AnnotationEntry, AnnotationFile, load_ground_truth
 from homeguard.eval.metrics import (
     EventEvalResult,
     GroundTruthInterval,
@@ -11,6 +12,9 @@ from homeguard.eval.metrics import (
 from homeguard.eval.replay import ReplayHarness, ReplayReport
 
 __all__ = [
+    "AnnotationEntry",
+    "AnnotationFile",
+    "load_ground_truth",
     "EventEvalResult",
     "GroundTruthInterval",
     "compute_roc_auc",
