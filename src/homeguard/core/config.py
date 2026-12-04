@@ -229,6 +229,8 @@ class CoordinatorConfig(BaseModel):
 
     camera_timeout_seconds: int = 30
     incident_link_window_seconds: int = 120
+    dedupe_window_seconds: int = 0
+    fully_connected_fallback: bool = False
     severity_weights: dict[str, float] = Field(
         default_factory=lambda: {
             "wall_climb": 1.0,

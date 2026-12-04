@@ -78,6 +78,8 @@ class CoordinatorAgent(BaseAgent):
         self._last_seen: dict[str, datetime] = {}
         # camera_id → currently open Incident (None if resolved)
         self._open_incidents: dict[str, Incident] = {}
+        self._last_event_at: dict[str, datetime] = {}  # incident.id → last event time
+        self._dedupe_cache: dict[tuple[str, str, str | None], datetime] = {}
         self._all_incidents: list[Incident] = []
         self._lock = asyncio.Lock()
 
@@ -126,6 +128,12 @@ class CoordinatorAgent(BaseAgent):
             self._update_last_seen(event)
 
             if event.event_type in (EventType.CAMERA_ONLINE, EventType.CAMERA_OFFLINE):
+                if (
+                    event.event_type == EventType.CAMERA_ONLINE
+                    and event.camera_id not in self._known_cameras
+                ):
+                    self._known_cameras.add(event.camera_id)
+                    self._neighbours.setdefault(event.camera_id, {})
                 self._log.info(
                     "camera lifecycle event type=%r camera_id=%r",
                     event.event_type,
@@ -160,29 +168,53 @@ class CoordinatorAgent(BaseAgent):
         now = self._clock.now()
         link_window = timedelta(seconds=self._config.incident_link_window_seconds)
 
-        # --- same-camera link ---
-        incident = self._open_incidents.get(event.camera_id)
-        if incident and (now - incident.started_at) <= link_window:
-            self._add_event_to_incident(incident, event, now)
+        # --- dedupe check ---
+        dedupe_key = (event.camera_id, str(event.event_type), event.track_id)
+        last_dup = self._dedupe_cache.get(dedupe_key)
+        if (
+            last_dup is not None
+            and (now - last_dup).total_seconds() < self._config.dedupe_window_seconds
+        ):
+            existing = self._open_incidents.get(event.camera_id)
+            if existing is not None:
+                self._last_event_at[existing.id] = now
             self._log.debug(
-                "event linked to existing incident id=%s camera=%r type=%r",
-                incident.id[:8],
+                "deduped event camera=%r type=%r track=%r",
                 event.camera_id,
                 event.event_type,
+                event.track_id,
             )
-            await self._publish_incident(incident, now)
             return
+        self._dedupe_cache[dedupe_key] = now
 
-        # --- cross-camera link: check neighbours ---
+        # --- same-camera link ---
+        incident = self._open_incidents.get(event.camera_id)
+        if incident:
+            last_at = self._last_event_at.get(incident.id, incident.started_at)
+            if (now - last_at) <= link_window:
+                self._add_event_to_incident(incident, event, now)
+                self._log.debug(
+                    "event linked to existing incident id=%s camera=%r type=%r",
+                    incident.id[:8],
+                    event.camera_id,
+                    event.event_type,
+                )
+                await self._publish_incident(incident, now)
+                return
+
+        # --- cross-camera link: check neighbours (or fully-connected fallback) ---
         neighbours = self._neighbours.get(event.camera_id, {})
+        if not neighbours and self._config.fully_connected_fallback:
+            neighbours = {cid: None for cid in self._known_cameras if cid != event.camera_id}
+
         for nb_id, transit_secs in neighbours.items():
             nb_incident = self._open_incidents.get(nb_id)
             if nb_incident is None:
                 continue
             effective_window = link_window + timedelta(seconds=transit_secs or 0)
-            if (now - nb_incident.started_at) <= effective_window:
+            last_at = self._last_event_at.get(nb_incident.id, nb_incident.started_at)
+            if (now - last_at) <= effective_window:
                 self._add_event_to_incident(nb_incident, event, now)
-                # Also register this incident under the new camera
                 self._open_incidents[event.camera_id] = nb_incident
                 self._log.info(
                     "cross-camera link: cam=%r → incident=%s (via neighbour cam=%r)",
@@ -200,7 +232,9 @@ class CoordinatorAgent(BaseAgent):
             state=IncidentState.OPEN,
             severity=self._score_severity(event),
             started_at=event.timestamp,
+            summary=self._format_timeline_step(event),
         )
+        self._last_event_at[new_incident.id] = now
         # Escalate immediately if first event already crosses the threshold.
         if new_incident.severity >= SEVERITY_HIGH:
             new_incident.state = IncidentState.ESCALATED
@@ -225,6 +259,10 @@ class CoordinatorAgent(BaseAgent):
         incident.event_ids.append(event.id)
         if event.camera_id not in incident.camera_ids:
             incident.camera_ids.append(event.camera_id)
+        self._last_event_at[incident.id] = now
+
+        step_str = self._format_timeline_step(event)
+        incident.summary = f"{incident.summary} -> {step_str}" if incident.summary else step_str
 
         new_severity = self._score_severity(event)
         if new_severity > incident.severity:
@@ -239,6 +277,13 @@ class CoordinatorAgent(BaseAgent):
                 incident.severity,
                 incident.camera_ids,
             )
+
+    @staticmethod
+    def _format_timeline_step(event: Event) -> str:
+        """Format a single event as a plain-language timeline entry."""
+        ts = event.timestamp.strftime("%H:%M:%S")
+        zone_part = f"@{event.zone}" if event.zone else ""
+        return f"{ts} {event.camera_id}{zone_part} {event.event_type} ({event.score:.2f})"
 
     def _score_severity(self, event: Event) -> float:
         """Map event score → incident severity using per-type weights from config."""
@@ -269,18 +314,23 @@ class CoordinatorAgent(BaseAgent):
                     cam_id
                     for cam_id, inc in self._open_incidents.items()
                     if inc.state in (IncidentState.OPEN, IncidentState.ESCALATED)
-                    and (now - inc.started_at) > stale_threshold
+                    and (now - self._last_event_at.get(inc.id, inc.started_at)) > stale_threshold
                 ]
+                resolved_incidents: list[Incident] = []
                 for cam_id in stale_cameras:
                     inc = self._open_incidents.pop(cam_id)
-                    inc.state = IncidentState.RESOLVED
-                    inc.ended_at = now
-                    self._log.info(
-                        "incident auto-resolved id=%s camera=%r age=%.0fs",
-                        inc.id[:8],
-                        cam_id,
-                        (now - inc.started_at).total_seconds(),
-                    )
+                    if inc.state != IncidentState.RESOLVED:
+                        inc.state = IncidentState.RESOLVED
+                        inc.ended_at = now
+                        resolved_incidents.append(inc)
+                        self._log.info(
+                            "incident auto-resolved id=%s camera=%r age=%.0fs",
+                            inc.id[:8],
+                            cam_id,
+                            (now - inc.started_at).total_seconds(),
+                        )
+                for inc in resolved_incidents:
+                    await self._publish_incident(inc, now)
 
     # ------------------------------------------------------------------
     # Camera health monitor
@@ -318,6 +368,25 @@ class CoordinatorAgent(BaseAgent):
         """Publish an Incident update to the 'incidents' topic."""
         envelope = Envelope.from_incident(incident, sender=self.agent_id, sent_at=now)
         await self._bus.publish("incidents", envelope)
+
+    # ------------------------------------------------------------------
+    # Runtime camera join / leave
+    # ------------------------------------------------------------------
+
+    async def register_camera(self, config: CameraConfig) -> None:
+        """Add or update a camera in the coordinator's topology at runtime."""
+        async with self._lock:
+            self._known_cameras.add(config.id)
+            self._neighbours[config.id] = {n.id: n.transit_seconds for n in config.neighbors}
+            self._log.info("registered camera at runtime camera_id=%r", config.id)
+
+    async def unregister_camera(self, camera_id: str) -> None:
+        """Remove a camera from the coordinator's active set at runtime."""
+        async with self._lock:
+            self._known_cameras.discard(camera_id)
+            self._neighbours.pop(camera_id, None)
+            self._last_seen.pop(camera_id, None)
+            self._log.info("unregistered camera at runtime camera_id=%r", camera_id)
 
     # ------------------------------------------------------------------
     # Read-only accessors (for tests and the demo script)

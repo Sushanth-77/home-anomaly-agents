@@ -468,3 +468,105 @@ class TestCoordinatorAgent:
         assert coord.camera_last_seen("cam_01") is not None
         assert len(coord.all_incidents) == 0
         await coord.stop()
+
+    async def test_dedupe_suppresses_duplicate_events_within_window(self) -> None:
+        bus = _make_bus()
+        clock = _make_clock()
+        coord = await self._start_coord(
+            bus,
+            clock,
+            coord_config=_coord_config(dedupe_window_seconds=10),
+        )
+        e1 = _make_event(camera_id="cam_01", score=0.7, timestamp=clock.now())
+        e2 = _make_event(camera_id="cam_01", score=0.7, timestamp=clock.now())
+        await _send_event(bus, e1)
+        clock.advance(seconds=3)
+        await _send_event(bus, e2)
+        await asyncio.sleep(0.05)
+
+        assert len(coord.all_incidents) == 1
+        assert len(coord.all_incidents[0].event_ids) == 1
+        await coord.stop()
+
+    async def test_fully_connected_fallback_links_without_neighbors(self) -> None:
+        bus = _make_bus()
+        clock = _make_clock()
+        configs = [_cam_config("cam_01"), _cam_config("cam_02")]
+        coord = await self._start_coord(
+            bus,
+            clock,
+            cam_configs=configs,
+            coord_config=_coord_config(fully_connected_fallback=True),
+        )
+        await _send_event(bus, _make_event(camera_id="cam_01", score=0.6, timestamp=clock.now()))
+        clock.advance(seconds=5)
+        await _send_event(bus, _make_event(camera_id="cam_02", score=0.8, timestamp=clock.now()))
+        await asyncio.sleep(0.05)
+
+        assert len(coord.all_incidents) == 1
+        assert coord.all_incidents[0].camera_ids == ["cam_01", "cam_02"]
+        await coord.stop()
+
+    async def test_incident_summary_builds_timeline(self) -> None:
+        bus = _make_bus()
+        clock = _make_clock()
+        coord = await self._start_coord(bus, clock)
+        await _send_event(
+            bus,
+            _make_event(
+                camera_id="cam_01",
+                event_type=EventType.LOITERING,
+                score=0.7,
+                timestamp=clock.now(),
+            ),
+        )
+        clock.advance(seconds=10)
+        await _send_event(
+            bus,
+            _make_event(
+                camera_id="cam_01",
+                event_type=EventType.WALL_CLIMB,
+                score=0.95,
+                timestamp=clock.now(),
+            ),
+        )
+        await asyncio.sleep(0.05)
+
+        summary = coord.all_incidents[0].summary
+        assert "cam_01" in summary
+        assert "loitering" in summary
+        assert "wall_climb" in summary
+        assert "->" in summary
+        await coord.stop()
+
+    async def test_runtime_camera_join_and_leave(self) -> None:
+        bus = _make_bus()
+        clock = _make_clock()
+        coord = await self._start_coord(bus, clock)
+        assert coord.known_cameras == {"cam_01"}
+
+        await coord.register_camera(_cam_config("cam_new"))
+        assert coord.known_cameras == {"cam_01", "cam_new"}
+
+        await coord.unregister_camera("cam_new")
+        assert coord.known_cameras == {"cam_01"}
+        await coord.stop()
+
+    async def test_last_event_at_keeps_active_incident_open(self) -> None:
+        bus = _make_bus()
+        clock = _make_clock()
+        coord = await self._start_coord(
+            bus,
+            clock,
+            coord_config=_coord_config(incident_link_window_seconds=10, dedupe_window_seconds=1),
+        )
+        await _send_event(bus, _make_event(camera_id="cam_01", score=0.5, timestamp=clock.now()))
+        clock.advance(seconds=6)
+        await _send_event(bus, _make_event(camera_id="cam_01", score=0.6, timestamp=clock.now()))
+        clock.advance(seconds=6)  # 12s since started_at, but only 6s since last event!
+        await _send_event(bus, _make_event(camera_id="cam_01", score=0.7, timestamp=clock.now()))
+        await asyncio.sleep(0.05)
+
+        assert len(coord.all_incidents) == 1
+        assert len(coord.all_incidents[0].event_ids) == 3
+        await coord.stop()

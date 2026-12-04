@@ -11,6 +11,7 @@ log_level: "INFO"      # DEBUG | INFO | WARNING | ERROR
 coordinator:
   camera_timeout_seconds: 30        # mark camera offline after this many seconds
   incident_link_window_seconds: 120 # max age for linking a new event into an open incident
+  dedupe_window_seconds: 5          # suppress duplicate (camera, type, track) within this window
   severity_weights:                 # used to compute incident.severity (0-1 float)
     wall_climb: 1.0
     entry_wrong_route: 0.9

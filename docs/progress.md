@@ -199,3 +199,29 @@ pytest -q         → 216 passed in 4.14s
 - Track `last_event_at` for accurate incident GC, fully-connected fallback when `neighbors` is empty, alert dedupe, and plain-language incident timeline summaries
 
 ---
+
+## 2026-12-04 — Task 7: Coordinator Logic Improvements
+
+**Goal**: Upgrade `CoordinatorAgent` with accurate last-event GC, fully-connected fallback, alert deduplication, plain-language incident timelines, and runtime camera join/leave.
+
+### Completed
+- `src/homeguard/core/config.py` + `configs/system.example.yaml`: added `dedupe_window_seconds` and `fully_connected_fallback` to `CoordinatorConfig`
+- `src/homeguard/agents/coordinator.py`:
+  - Track `_last_event_at` per incident for linking and GC (and publish resolved incidents)
+  - Optional `fully_connected_fallback` when a camera has no configured neighbors
+  - Event deduplication within `dedupe_window_seconds`
+  - Plain-language timeline `summary` on `Incident`
+  - `register_camera()` / `unregister_camera()` + auto-registration on `CAMERA_ONLINE`
+- `tests/test_agents.py`: 5 new tests covering dedupe, fully-connected fallback, timeline summary, runtime join/leave, and `last_event_at` linking
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 41 source files
+pytest -q         → 221 passed in 4.55s
+```
+
+### Next: Task 8 — Evaluation harness
+- Frame/event-level metrics (AUC, detection rate, detection delay, false alarms per camera per day) + deterministic replay harness
+
+---
