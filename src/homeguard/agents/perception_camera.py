@@ -26,6 +26,7 @@ from homeguard.core.clock import Clock
 from homeguard.core.config import CameraConfig
 from homeguard.core.schemas import BoundingBox, EventType
 from homeguard.perception.pipeline import PerceptionPipeline
+from homeguard.rules.engine import BehaviorRuleEngine
 from homeguard.video.source import Frame
 
 logger = logging.getLogger(__name__)
@@ -50,9 +51,11 @@ class PerceptionCameraAgent(CameraAgent):
         clock: Clock,
         pipeline: PerceptionPipeline,
         target_fps: int = 5,
+        rule_engine: BehaviorRuleEngine | None = None,
     ) -> None:
         super().__init__(config=config, bus=bus, clock=clock, target_fps=target_fps)
         self._pipeline = pipeline
+        self._rule_engine = rule_engine
 
     # ------------------------------------------------------------------
     # Override: warmup model before entering frame loop
@@ -69,6 +72,8 @@ class PerceptionCameraAgent(CameraAgent):
             await super()._run()
         finally:
             self._pipeline.reset()
+            if self._rule_engine is not None:
+                self._rule_engine.reset()
 
     # ------------------------------------------------------------------
     # Override: perception on each frame
@@ -92,6 +97,20 @@ class PerceptionCameraAgent(CameraAgent):
                 track_id=track.track_id,
                 bbox=bbox,
             )
+
+        if self._rule_engine is not None:
+            for hit in self._rule_engine.evaluate(tracks, now=self._clock.now()):
+                x1, y1, x2, y2 = hit.bbox
+                hit_bbox = BoundingBox(
+                    x=x1, y=y1, width=max(0.0, x2 - x1), height=max(0.0, y2 - y1)
+                )
+                await self.publish_anomaly_event(
+                    event_type=hit.event_type,
+                    score=hit.score,
+                    zone=hit.zone,
+                    track_id=hit.track_id,
+                    bbox=hit_bbox,
+                )
 
         if tracks:
             self._log.debug(

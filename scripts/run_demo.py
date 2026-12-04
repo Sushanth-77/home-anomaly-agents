@@ -179,9 +179,9 @@ def print_incident_summary(coordinator: CoordinatorAgent) -> None:
     resolved = sum(1 for i in incidents if i.state == IncidentState.RESOLVED)
 
     print(
-        f"\n{'─'*70}\n"
+        f"\n{'─' * 70}\n"
         f"  INCIDENT SUMMARY   total={len(incidents)}  open={open_count}  resolved={resolved}\n"
-        f"{'─'*70}"
+        f"{'─' * 70}"
     )
     if not incidents:
         print("  (no incidents yet)")
@@ -193,7 +193,7 @@ def print_incident_summary(coordinator: CoordinatorAgent) -> None:
             f"id={inc.id[:8]}  cam={cams:<12}  "
             f"events={len(inc.event_ids)}  age={age:.0f}s"
         )
-    print(f"{'─'*70}\n")
+    print(f"{'─' * 70}\n")
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +290,7 @@ async def run_demo(
     await injector.start()
 
     logger.info(
-        "\n%s\n  HomeGuard demo running — %d camera(s)%s\n" "  Press Ctrl-C to stop\n%s",
+        "\n%s\n  HomeGuard demo running — %d camera(s)%s\n  Press Ctrl-C to stop\n%s",
         "=" * 60,
         len(cam_list),
         "  (synthetic events only — no-video mode)" if no_video else "",

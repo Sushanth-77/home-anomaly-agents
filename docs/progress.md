@@ -135,3 +135,25 @@ pytest -q         → 192 passed in 3.68s
 - Zone membership, dwell-time (loitering), trip-line crossing, wall-climb heuristic, night presence, wrong-route entry
 
 ---
+
+## 2026-12-04 — Task 4: Deterministic Behavior Rule Engine
+
+**Goal**: Add auditable, deterministic rules over confirmed person tracks using normalised `[0, 1]` geometry and injected `Clock` timestamps.
+
+### Completed
+- `src/homeguard/rules/geometry.py`: `bbox_anchor()`, `point_in_polygon()`, `segments_intersect()`, `crossed_line_in_direction()`
+- `src/homeguard/rules/engine.py`: `BehaviorRuleEngine`, `RuleConfig`, `RuleHit` (`NIGHT_PRESENCE`, `LOITERING`, `WALL_CLIMB`, `ENTRY_WRONG_ROUTE`) with per-track dwell timers and cooldowns
+- `src/homeguard/agents/perception_camera.py`: optional `rule_engine` hook wired into `_on_frame()` and `reset()`
+- `tests/test_rules.py`: 9 unit tests covering geometry, all 4 rule types, cooldowns, and `PerceptionCameraAgent` integration
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 36 source files
+pytest -q         → 201 passed in 3.68s
+```
+
+### Next: Task 5 — Event simulator
+- N virtual cameras with scripted multi-camera burglary sequences for coordinator testing
+
+---
