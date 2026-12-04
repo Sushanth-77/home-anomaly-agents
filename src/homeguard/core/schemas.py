@@ -51,6 +51,7 @@ class EventType(StrEnum):
     ENTRY_WRONG_ROUTE = "entry_wrong_route"  # entry via non-door region
     NIGHT_PRESENCE = "night_presence"  # person detected during night hours
     NORMALITY_ANOMALY = "normality_anomaly"  # contrastive model flags deviation
+    PERSON_DETECTED = "person_detected"  # raw output of perception pipeline (Task 2)
     CAMERA_OFFLINE = "camera_offline"  # camera agent lost its video source
     CAMERA_ONLINE = "camera_online"  # camera agent (re-)connected
 

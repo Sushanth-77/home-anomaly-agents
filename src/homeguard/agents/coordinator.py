@@ -133,6 +133,9 @@ class CoordinatorAgent(BaseAgent):
                 )
                 return  # lifecycle events don't create incidents
 
+            if event.event_type == EventType.PERSON_DETECTED:
+                return  # raw perception output; rules/normality emit anomalies
+
             await self._link_event(event)
 
     def _update_last_seen(self, event: Event) -> None:

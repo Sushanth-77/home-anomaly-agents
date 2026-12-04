@@ -11,6 +11,9 @@ dependencies = [
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "opencv-python-headless>=4.8",
+    "ultralytics>=8.0",
+    "torch>=2.1",
+    "torchvision>=0.16",
 ]
 
 # Dev dependencies are in [dependency-groups] (PEP 735) so that
@@ -88,5 +91,20 @@ explicit_package_bases = true
 testpaths = ["tests"]
 asyncio_mode = "auto"                       # pytest-asyncio: auto-detect async tests
 asyncio_default_fixture_loop_scope = "function"  # suppress deprecation warning
+asyncio_default_test_loop_scope = "function"
 log_cli = true
 log_cli_level = "INFO"
+
+# ---------------------------------------------------------------------------
+# uv — package resolver / installer
+# Why: torch CUDA build is 2 GB+. We pin to the CPU index so `uv sync` on
+# the dev laptop gets a ~200 MB CPU-only build. GPU machines can override.
+# ---------------------------------------------------------------------------
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }

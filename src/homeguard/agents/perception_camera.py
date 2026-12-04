@@ -1,0 +1,102 @@
+"""
+PerceptionCameraAgent — CameraAgent with real person detection and tracking.
+
+Design rationale:
+- Inherits all VideoSource driving and bus publishing from CameraAgent.
+- Overrides _on_frame() to run the PerceptionPipeline synchronously in a
+  thread executor (asyncio.to_thread) so the event loop never blocks on
+  the CPU-bound YOLO inference.
+- Publishes one PERSON_DETECTED event per confirmed track per processed frame.
+  The event carries: track_id (stable cross-frame ID), bbox (normalised [0,1]),
+  and score (detection confidence). The behavior rule engine (Task 4) will
+  analyse these tracks for LOITERING, WALL_CLIMB etc.
+- Pipeline is reset() on shutdown so track IDs restart cleanly on reconnect.
+- warmup() is called in _run() before the first frame so the YOLO model is
+  loaded while the queue fills — hiding the first-frame lag from the user.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from homeguard.agents.camera import CameraAgent
+from homeguard.core.bus import MessageBus
+from homeguard.core.clock import Clock
+from homeguard.core.config import CameraConfig
+from homeguard.core.schemas import BoundingBox, EventType
+from homeguard.perception.pipeline import PerceptionPipeline
+from homeguard.video.source import Frame
+
+logger = logging.getLogger(__name__)
+
+
+class PerceptionCameraAgent(CameraAgent):
+    """CameraAgent with actual person detection and tracking.
+
+    Args:
+        config:     CameraConfig for this camera.
+        bus:        Shared message bus.
+        clock:      Injected clock.
+        pipeline:   PerceptionPipeline (detector + tracker). Injected so
+                    tests can pass in a mock without touching YOLO.
+        target_fps: Frame processing rate. Default 5 FPS on CPU.
+    """
+
+    def __init__(
+        self,
+        config: CameraConfig,
+        bus: MessageBus,
+        clock: Clock,
+        pipeline: PerceptionPipeline,
+        target_fps: int = 5,
+    ) -> None:
+        super().__init__(config=config, bus=bus, clock=clock, target_fps=target_fps)
+        self._pipeline = pipeline
+
+    # ------------------------------------------------------------------
+    # Override: warmup model before entering frame loop
+    # ------------------------------------------------------------------
+
+    async def _run(self) -> None:
+        """Warmup YOLO model, then delegate to CameraAgent._run()."""
+        self._log.info("warming up perception model camera_id=%r", self._config.id)
+        # warmup() blocks; run it in executor so event loop stays free.
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self._pipeline.warmup)
+        self._log.info("perception model ready camera_id=%r", self._config.id)
+        try:
+            await super()._run()
+        finally:
+            self._pipeline.reset()
+
+    # ------------------------------------------------------------------
+    # Override: perception on each frame
+    # ------------------------------------------------------------------
+
+    async def _on_frame(self, frame: Frame) -> None:
+        """Run detection + tracking and publish PERSON_DETECTED events.
+
+        Runs the pipeline synchronously in a thread executor.
+        Publishes one PERSON_DETECTED event per confirmed track.
+        """
+        loop = asyncio.get_event_loop()
+        tracks = await loop.run_in_executor(None, self._pipeline.process, frame.image)
+
+        for track in tracks:
+            x1, y1, x2, y2 = track.bbox
+            bbox = BoundingBox(x=x1, y=y1, width=max(0.0, x2 - x1), height=max(0.0, y2 - y1))
+            await self.publish_anomaly_event(
+                event_type=EventType.PERSON_DETECTED,
+                score=track.confidence,
+                track_id=track.track_id,
+                bbox=bbox,
+            )
+
+        if tracks:
+            self._log.debug(
+                "frame %d: %d person(s) tracked camera_id=%r",
+                frame.frame_index,
+                len(tracks),
+                frame.camera_id,
+            )

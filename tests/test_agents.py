@@ -449,3 +449,22 @@ class TestCoordinatorAgent:
         coord = await self._start_coord(bus, clock, cam_configs=configs)
         assert coord.known_cameras == {"cam_01", "cam_02", "cam_03"}
         await coord.stop()
+
+    async def test_person_detected_updates_last_seen_without_incident(self) -> None:
+        """Raw PERSON_DETECTED events refresh health without creating incidents."""
+        bus = _make_bus()
+        clock = _make_clock()
+        coord = await self._start_coord(bus, clock)
+
+        event = _make_event(
+            camera_id="cam_01",
+            event_type=EventType.PERSON_DETECTED,
+            score=0.9,
+            timestamp=clock.now(),
+        )
+        await _send_event(bus, event)
+        await asyncio.sleep(0.05)
+
+        assert coord.camera_last_seen("cam_01") is not None
+        assert len(coord.all_incidents) == 0
+        await coord.stop()

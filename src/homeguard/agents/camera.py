@@ -27,7 +27,7 @@ from homeguard.agents.base import BaseAgent
 from homeguard.core.bus import MessageBus
 from homeguard.core.clock import Clock
 from homeguard.core.config import CameraConfig
-from homeguard.core.schemas import Envelope, Event, EventType
+from homeguard.core.schemas import BoundingBox, Envelope, Event, EventType
 from homeguard.video.source import Frame, make_video_source
 
 logger = logging.getLogger(__name__)
@@ -180,6 +180,7 @@ class CameraAgent(BaseAgent):
         score: float,
         zone: str | None = None,
         track_id: str | None = None,
+        bbox: BoundingBox | None = None,
     ) -> None:
         """Publish an anomaly event from within _on_frame().
 
@@ -193,13 +194,15 @@ class CameraAgent(BaseAgent):
             timestamp=self._clock.now(),
             zone=zone,
             track_id=track_id,
+            bbox=bbox,
         )
         envelope = Envelope.from_event(event, sender=self.agent_id, sent_at=self._clock.now())
         await self._bus.publish(f"events/{self._config.id}", envelope)
         self._log.info(
-            "anomaly event published type=%r score=%.2f camera_id=%r zone=%r",
+            "anomaly event published type=%r score=%.2f camera_id=%r zone=%r track_id=%r",
             event_type,
             score,
             self._config.id,
             zone,
+            track_id,
         )

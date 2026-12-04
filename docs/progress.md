@@ -90,3 +90,27 @@ uv run python scripts/run_demo.py --duration 22 --no-video → ✅
 - Test on public surveillance dataset clips
 
 ---
+
+## 2026-12-04 — Task 2: Perception Pipeline (Detection + Tracking)
+
+**Goal**: Add CPU-friendly person detection and tracking behind `PerceptionCameraAgent`.
+
+### Completed
+- `src/homeguard/perception/detector.py`: `PersonDetector` wrapping Ultralytics YOLO (COCO class 0 `person`, lazy model load, CPU default, normalised `[0, 1]` `Detection` boxes)
+- `src/homeguard/perception/tracker.py`: `IoUTracker` + `Track` (greedy IoU matching, `min_hits` confirmation, `max_misses` pruning)
+- `src/homeguard/perception/pipeline.py`: `PerceptionPipeline` chaining detector + tracker with `warmup()` and `reset()`
+- `src/homeguard/agents/perception_camera.py`: `PerceptionCameraAgent` running `PerceptionPipeline` in executor and publishing `EventType.PERSON_DETECTED` with `track_id` and `bbox`
+- `src/homeguard/agents/coordinator.py`: ignore raw `PERSON_DETECTED` events for incident creation (still updates `camera_last_seen`)
+- `tests/test_perception.py` + `tests/test_agents.py`: unit tests for detector, tracker, pipeline, `PerceptionCameraAgent`, and coordinator filtering
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 30 source files
+pytest -q         → 176 passed in 3.79s
+```
+
+### Deferred / Next
+- Pose estimation remains optional/deferred; next up is Task 3 (zone annotation tool) and Task 4 (behavior rule engine).
+
+---
