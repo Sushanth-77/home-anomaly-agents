@@ -1,0 +1,231 @@
+"""
+Time-of-day-conditioned memory bank and calibrated NormalityScorer.
+
+Design rationale:
+- Normal appearance at 2 PM differs sharply from 2 AM. Partitioning prototypes
+  into day/night buckets (using NightHours) avoids daytime scenes masking night
+  anomalies and vice versa.
+- Coreset subsampling bounds memory size for fast CPU nearest-neighbor lookup.
+- ScoreCalibrator maps raw cosine distance in [0, 2] to a calibrated [0, 1]
+  percentile score against normal calibration footage, matching Event.score.
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_left
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import cast
+
+import numpy as np
+import torch
+import torch.nn.functional as F  # noqa: N812
+
+from homeguard.core.config import NightHours
+from homeguard.normality.contrastive import ContrastiveHead, FrameEncoder
+
+
+@dataclass(frozen=True)
+class NormalityResult:
+    """Output of NormalityScorer.score_frame()."""
+
+    calibrated_score: float  # [0, 1] percentile against normal calibration data
+    raw_distance: float  # 1 - max cosine similarity in [0, 2]
+    is_anomaly: bool
+    bucket: str  # "day" | "night" (or "all" when time-conditioning is disabled)
+
+
+class TimeConditionedMemoryBank:
+    """Stores L2-normalised normal prototype embeddings partitioned by time bucket."""
+
+    def __init__(self, max_per_bucket: int = 500, use_time_conditioning: bool = True) -> None:
+        if max_per_bucket <= 0:
+            raise ValueError(f"max_per_bucket must be > 0, got {max_per_bucket}")
+        self._max_per_bucket = max_per_bucket
+        self._use_time_conditioning = use_time_conditioning
+        self._buckets: dict[str, torch.Tensor] = {}
+
+    def bucket_name(self, is_night: bool) -> str:
+        """Return the bucket key for the given time-of-day flag."""
+        if not self._use_time_conditioning:
+            return "all"
+        return "night" if is_night else "day"
+
+    def add(self, embeddings: torch.Tensor, is_night: bool = False) -> None:
+        """Add L2-normalised embeddings (N, D) or (D,) to the appropriate bucket."""
+        if embeddings.ndim == 1:
+            embeddings = embeddings.unsqueeze(0)
+        normed = F.normalize(embeddings.detach().cpu(), dim=-1)
+        key = self.bucket_name(is_night)
+
+        if key in self._buckets:
+            combined = torch.cat([self._buckets[key], normed], dim=0)
+        else:
+            combined = normed
+
+        if combined.shape[0] > self._max_per_bucket:
+            step = combined.shape[0] / self._max_per_bucket
+            indices = [int(i * step) for i in range(self._max_per_bucket)]
+            combined = combined[indices]
+
+        self._buckets[key] = combined
+
+    def distance(self, embedding: torch.Tensor, is_night: bool = False) -> float:
+        """Return cosine distance (1 - max_sim) in [0, 2] to nearest normal prototype."""
+        key = self.bucket_name(is_night)
+        bank = self._buckets.get(key)
+        if bank is None or bank.shape[0] == 0:
+            # Fallback to any populated bucket if this bucket is empty
+            for candidate in self._buckets.values():
+                if candidate.shape[0] > 0:
+                    bank = candidate
+                    break
+        if bank is None or bank.shape[0] == 0:
+            return 1.0  # neutral distance when uncalibrated
+
+        query = F.normalize(embedding.detach().cpu().view(1, -1), dim=-1)
+        sims = torch.matmul(query, bank.T).squeeze(0)
+        max_sim = float(sims.max().item())
+        return max(0.0, min(2.0, 1.0 - max_sim))
+
+    def size(self, is_night: bool | None = None) -> int:
+        """Return number of stored prototypes (total or for a specific bucket)."""
+        if is_night is None:
+            return sum(t.shape[0] for t in self._buckets.values())
+        key = self.bucket_name(is_night)
+        return int(self._buckets[key].shape[0]) if key in self._buckets else 0
+
+    def state_dict(self) -> dict[str, object]:
+        """Serialisable representation of the memory bank."""
+        return {
+            "max_per_bucket": self._max_per_bucket,
+            "use_time_conditioning": self._use_time_conditioning,
+            "buckets": {k: v.clone() for k, v in self._buckets.items()},
+        }
+
+    @classmethod
+    def from_state_dict(cls, state: dict[str, object]) -> TimeConditionedMemoryBank:
+        """Restore a TimeConditionedMemoryBank from state_dict()."""
+        bank = cls(
+            max_per_bucket=cast(int, state["max_per_bucket"]),
+            use_time_conditioning=bool(state["use_time_conditioning"]),
+        )
+        raw_buckets: dict[str, torch.Tensor] = state["buckets"]  # type: ignore[assignment]
+        bank._buckets = {k: v.clone() for k, v in raw_buckets.items()}
+        return bank
+
+
+class ScoreCalibrator:
+    """Maps raw distances to [0, 1] empirical percentiles on normal validation data."""
+
+    def __init__(self, sorted_normal_distances: list[float] | None = None) -> None:
+        self._sorted: list[float] = sorted(sorted_normal_distances or [])
+
+    def fit(self, normal_distances: list[float]) -> None:
+        """Store sorted normal distances from calibration footage."""
+        self._sorted = sorted(normal_distances)
+
+    def calibrate(self, raw_distance: float) -> float:
+        """Return empirical CDF percentile in [0.0, 1.0]."""
+        if not self._sorted:
+            # Uncalibrated fallback: map [0, 2] linearly into [0, 1]
+            return max(0.0, min(1.0, raw_distance * 0.5))
+        idx = bisect_left(self._sorted, raw_distance)
+        return idx / len(self._sorted)
+
+    def state_dict(self) -> list[float]:
+        return list(self._sorted)
+
+
+class NormalityScorer:
+    """End-to-end per-camera normality scorer (encoder + head + memory bank)."""
+
+    def __init__(
+        self,
+        encoder: FrameEncoder,
+        head: ContrastiveHead,
+        memory_bank: TimeConditionedMemoryBank,
+        calibrator: ScoreCalibrator | None = None,
+        night_hours: NightHours | None = None,
+        anomaly_threshold: float = 0.95,
+        local_utc_offset_minutes: int = 0,
+    ) -> None:
+        self._encoder = encoder
+        self._head = head.eval()
+        self._bank = memory_bank
+        self._calibrator = calibrator or ScoreCalibrator()
+        self._night_hours = night_hours or NightHours(start="22:00", end="06:00")
+        self._threshold = anomaly_threshold
+        self._utc_offset = timedelta(minutes=local_utc_offset_minutes)
+
+    def _is_night(self, now: datetime) -> bool:
+        local_time = (now + self._utc_offset).time()
+        return self._night_hours.is_night(local_time)
+
+    def embed_frame(self, frame_bgr: np.ndarray) -> torch.Tensor:
+        """Compute L2-normalised contrastive embedding for a BGR frame."""
+        feat = self._encoder.encode(frame_bgr)
+        with torch.no_grad():
+            emb: torch.Tensor = self._head(feat.unsqueeze(0)).squeeze(0)
+        return emb
+
+    def fit_normal_frames(
+        self,
+        frames_with_times: list[tuple[np.ndarray, datetime]],
+        calibrate_split: float = 0.2,
+    ) -> None:
+        """Populate memory bank and fit score calibrator from normal footage."""
+        if not frames_with_times:
+            raise ValueError("frames_with_times must not be empty")
+
+        split_idx = max(1, int(len(frames_with_times) * (1.0 - calibrate_split)))
+        bank_items = frames_with_times[:split_idx]
+        cal_items = frames_with_times[split_idx:] or bank_items
+
+        for frame, ts in bank_items:
+            emb = self.embed_frame(frame)
+            self._bank.add(emb, is_night=self._is_night(ts))
+
+        raw_distances = [
+            self._bank.distance(self.embed_frame(frame), is_night=self._is_night(ts))
+            for frame, ts in cal_items
+        ]
+        self._calibrator.fit(raw_distances)
+
+    def score_frame(self, frame_bgr: np.ndarray, now: datetime) -> NormalityResult:
+        """Score a single BGR frame against the time-conditioned memory bank."""
+        is_night = self._is_night(now)
+        emb = self.embed_frame(frame_bgr)
+        raw_dist = self._bank.distance(emb, is_night=is_night)
+        calibrated = self._calibrator.calibrate(raw_dist)
+        return NormalityResult(
+            calibrated_score=round(calibrated, 4),
+            raw_distance=round(raw_dist, 4),
+            is_anomaly=calibrated >= self._threshold,
+            bucket=self._bank.bucket_name(is_night),
+        )
+
+    def save(self, path: str | Path) -> Path:
+        """Save head weights, memory bank, and calibrator to a checkpoint file."""
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "head_state": self._head.state_dict(),
+                "bank_state": self._bank.state_dict(),
+                "calibrator": self._calibrator.state_dict(),
+                "threshold": self._threshold,
+            },
+            dest,
+        )
+        return dest
+
+    def load_checkpoint(self, path: str | Path) -> None:
+        """Load head weights, memory bank, and calibrator from a checkpoint file."""
+        ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
+        self._head.load_state_dict(ckpt["head_state"])
+        self._head.eval()
+        self._bank = TimeConditionedMemoryBank.from_state_dict(ckpt["bank_state"])
+        self._calibrator = ScoreCalibrator(ckpt["calibrator"])
+        self._threshold = float(ckpt["threshold"])

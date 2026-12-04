@@ -25,6 +25,7 @@ from homeguard.core.bus import MessageBus
 from homeguard.core.clock import Clock
 from homeguard.core.config import CameraConfig
 from homeguard.core.schemas import BoundingBox, EventType
+from homeguard.normality.memory_bank import NormalityScorer
 from homeguard.perception.pipeline import PerceptionPipeline
 from homeguard.rules.engine import BehaviorRuleEngine
 from homeguard.video.source import Frame
@@ -52,10 +53,12 @@ class PerceptionCameraAgent(CameraAgent):
         pipeline: PerceptionPipeline,
         target_fps: int = 5,
         rule_engine: BehaviorRuleEngine | None = None,
+        normality_scorer: NormalityScorer | None = None,
     ) -> None:
         super().__init__(config=config, bus=bus, clock=clock, target_fps=target_fps)
         self._pipeline = pipeline
         self._rule_engine = rule_engine
+        self._normality_scorer = normality_scorer
 
     # ------------------------------------------------------------------
     # Override: warmup model before entering frame loop
@@ -110,6 +113,17 @@ class PerceptionCameraAgent(CameraAgent):
                     zone=hit.zone,
                     track_id=hit.track_id,
                     bbox=hit_bbox,
+                )
+
+        if self._normality_scorer is not None and tracks:
+            now = self._clock.now()
+            result = await loop.run_in_executor(
+                None, self._normality_scorer.score_frame, frame.image, now
+            )
+            if result.is_anomaly:
+                await self.publish_anomaly_event(
+                    event_type=EventType.NORMALITY_ANOMALY,
+                    score=result.calibrated_score,
                 )
 
         if tracks:

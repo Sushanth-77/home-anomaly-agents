@@ -177,3 +177,25 @@ pytest -q         → 207 passed in 3.93s
 - Frozen encoder + contrastive head + time-of-day-conditioned memory bank
 
 ---
+
+## 2026-12-04 — Task 6: Contrastive Normality Model & Memory Bank
+
+**Goal**: Learn per-camera normal appearance with a frozen backbone, contrastive projection head, and time-of-day-conditioned memory bank.
+
+### Completed
+- `src/homeguard/normality/contrastive.py`: `FrameEncoder` (ABC), `TorchvisionEncoder` (frozen MobileNetV3-Small for CPU), `ContrastiveHead` (L2-normalised 2-layer MLP), `nt_xent_loss()`
+- `src/homeguard/normality/memory_bank.py`: `TimeConditionedMemoryBank` (day/night buckets + coreset subsampling + ablation toggle), `ScoreCalibrator` (empirical CDF percentile), `NormalityScorer` (`fit_normal_frames()`, `score_frame()`, `save()`, `load_checkpoint()`)
+- `src/homeguard/agents/perception_camera.py`: optional `normality_scorer` hook (tiered cascade: runs when `tracks` are present, publishes `NORMALITY_ANOMALY`)
+- `tests/test_normality.py`: 9 unit tests covering head, NT-Xent loss, day/night isolation, ablation mode, calibration, checkpoint round-trip, and agent integration
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 41 source files
+pytest -q         → 216 passed in 4.14s
+```
+
+### Next: Task 7 — Coordinator logic improvements
+- Track `last_event_at` for accurate incident GC, fully-connected fallback when `neighbors` is empty, alert dedupe, and plain-language incident timeline summaries
+
+---
