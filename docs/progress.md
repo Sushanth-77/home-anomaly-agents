@@ -267,3 +267,20 @@ pytest -q         → 233 passed in 4.78s
 - VLM verifier (async, configurable local/cloud backend), cross-camera re-ID, scaling experiments, and dashboard
 
 ---
+
+## 2026-12-12 — Kaggle Contrastive Training Notebook
+
+**Goal**: Provide an exportable Kaggle GPU notebook to train `ContrastiveHead` on normal-only frames (CUHK Avenue via Drive + ShanghaiTech via Kaggle Input) and benchmark frame-level ROC-AUC.
+
+### Completed
+- `notebooks/requirements.txt`: Kaggle/Colab training dependencies
+- `notebooks/train_contrastive_head.ipynb`: downloads CUHK Avenue (`gdown`), auto-discovers ShanghaiTech inputs, extracts frozen `MobileNetV3-Small` pairs, trains `ContrastiveHead` with `nt_xent_loss`, evaluates raw vs contrastive ROC-AUC (with per-scene ShanghaiTech memory banks), and exports `contrastive_head.pt`
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 45 source files
+pytest -q         → 233 passed in 6.18s
+```
+
+---

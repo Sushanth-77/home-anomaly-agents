@@ -1,0 +1,9 @@
+# Dependencies for Kaggle/Colab training notebooks (HomeGuard normality head)
+torch>=2.1
+torchvision>=0.16
+opencv-python-headless>=4.8
+numpy>=1.26
+scipy>=1.11
+h5py>=3.10
+gdown>=5.1
+tqdm>=4.66
