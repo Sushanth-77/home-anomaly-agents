@@ -46,6 +46,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from homeguard.agents.camera import CameraAgent
 from homeguard.agents.coordinator import CoordinatorAgent
+from homeguard.agents.perception_camera import PerceptionCameraAgent
 from homeguard.core.bus import AsyncMessageBus
 from homeguard.core.clock import RealClock
 from homeguard.core.config import CameraConfig
@@ -60,6 +61,14 @@ from homeguard.core.schemas import (
     Incident,
     IncidentState,
 )
+from homeguard.normality import (
+    ContrastiveHead,
+    NormalityScorer,
+    TimeConditionedMemoryBank,
+    TorchvisionEncoder,
+)
+from homeguard.perception import PerceptionPipeline
+from homeguard.rules import BehaviorRuleEngine
 
 # ---------------------------------------------------------------------------
 # Logging setup
@@ -223,11 +232,46 @@ class _NullCameraAgent(CameraAgent):
 # ---------------------------------------------------------------------------
 
 
+def _build_normality_scorer(
+    cam: CameraConfig,
+    fallback_ckpt: Path | None,
+) -> NormalityScorer | None:
+    """Create a NormalityScorer if a checkpoint path is configured and exists."""
+    import torch
+
+    ckpt_str = cam.normality_checkpoint or (str(fallback_ckpt) if fallback_ckpt else None)
+    if not ckpt_str:
+        return None
+    ckpt_path = Path(ckpt_str)
+    if not ckpt_path.exists():
+        logger.warning("Normality checkpoint not found for %s: %s", cam.id, ckpt_path)
+        return None
+
+    encoder = TorchvisionEncoder(pretrained=True)
+    head = ContrastiveHead()
+    bank = TimeConditionedMemoryBank()
+    scorer = NormalityScorer(
+        encoder=encoder,
+        head=head,
+        memory_bank=bank,
+        night_hours=cam.night_hours,
+    )
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if "bank_state" in ckpt:
+        scorer.load_checkpoint(ckpt_path)
+    else:
+        head.load_state_dict(ckpt["head_state"])
+        head.eval()
+    logger.info("Loaded normality checkpoint for %s from %s", cam.id, ckpt_path)
+    return scorer
+
+
 async def run_demo(
     cameras_path: Path,
     system_path: Path,
     duration: float,
     no_video: bool,
+    normality_ckpt: Path | None = None,
 ) -> None:
     # --- load config --------------------------------------------------------
     cameras_cfg = load_cameras_config(cameras_path)
@@ -251,22 +295,40 @@ async def run_demo(
     )
 
     # --- camera agents ------------------------------------------------------
-    agent_class = _NullCameraAgent if no_video else CameraAgent
-    camera_agents = [
-        agent_class(
-            config=cam,
-            bus=bus,
-            clock=clock,
-            target_fps=system_cfg.target_fps,
-        )
-        for cam in cam_list
-    ]
+    camera_agents: list[CameraAgent]
+    if no_video:
+        camera_agents = [
+            _NullCameraAgent(
+                config=cam,
+                bus=bus,
+                clock=clock,
+                target_fps=system_cfg.target_fps,
+            )
+            for cam in cam_list
+        ]
+    else:
+        camera_agents = [
+            PerceptionCameraAgent(
+                config=cam,
+                bus=bus,
+                clock=clock,
+                pipeline=PerceptionPipeline.default(),
+                target_fps=system_cfg.target_fps,
+                rule_engine=BehaviorRuleEngine(cam),
+                normality_scorer=_build_normality_scorer(cam, normality_ckpt),
+            )
+            for cam in cam_list
+        ]
 
-    # --- synthetic event injector -------------------------------------------
-    injector = SimulatedEventInjector(
-        camera_configs=cam_list,
-        bus=bus,
-        interval_seconds=4.0,
+    # --- synthetic event injector (only in --no-video mode) -----------------
+    injector = (
+        SimulatedEventInjector(
+            camera_configs=cam_list,
+            bus=bus,
+            interval_seconds=4.0,
+        )
+        if no_video
+        else None
     )
 
     # --- subscribe to incidents for live logging ----------------------------
@@ -287,7 +349,8 @@ async def run_demo(
     await coordinator.start()
     for agent in camera_agents:
         await agent.start()
-    await injector.start()
+    if injector is not None:
+        await injector.start()
 
     logger.info(
         "\n%s\n  HomeGuard demo running — %d camera(s)%s\n  Press Ctrl-C to stop\n%s",
@@ -323,7 +386,8 @@ async def run_demo(
     finally:
         # --- graceful shutdown ----------------------------------------------
         logger.info("Stopping all agents…")
-        await injector.stop()
+        if injector is not None:
+            await injector.stop()
         for agent in camera_agents:
             await agent.stop()
         await coordinator.stop()
@@ -365,7 +429,18 @@ def _parse_args() -> argparse.Namespace:
         "--no-video",
         action="store_true",
         default=True,
-        help="Skip VideoSource; use synthetic events only (default until Task 2)",
+        help="Skip VideoSource; use synthetic events only",
+    )
+    parser.add_argument(
+        "--video",
+        action="store_true",
+        help="Run real PerceptionCameraAgent + rules + optional normality over video sources",
+    )
+    parser.add_argument(
+        "--normality-ckpt",
+        type=Path,
+        default=None,
+        help="Optional fallback normality checkpoint (.pt) if not set per camera",
     )
     return parser.parse_args()
 
@@ -377,6 +452,7 @@ if __name__ == "__main__":
             cameras_path=args.cameras,
             system_path=args.system,
             duration=args.duration,
-            no_video=args.no_video,
+            no_video=not args.video and args.no_video,
+            normality_ckpt=args.normality_ckpt,
         )
     )

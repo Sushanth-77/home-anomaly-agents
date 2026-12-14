@@ -284,3 +284,22 @@ pytest -q         → 233 passed in 6.18s
 ```
 
 ---
+
+## 2026-12-14 — Full Real-Video Pipeline Wiring & Queue Pacing
+
+**Goal**: Wire `PerceptionCameraAgent`, `BehaviorRuleEngine`, and `NormalityScorer` into `scripts/run_demo.py` (`--video`) and prevent queue overflow on fast file playback.
+
+### Completed
+- `src/homeguard/agents/camera.py`: added backpressure pacing (`qsize >= 60`) and `QueueFull`-safe `_enqueue()` so fast local `.mp4` decoding never crashes
+- `src/homeguard/core/config.py`: added optional `normality_checkpoint` field to `CameraConfig`
+- `scripts/run_demo.py`: added `--video` and `--normality-ckpt` flags to run `PerceptionCameraAgent` + `BehaviorRuleEngine` + optional `NormalityScorer` (supports both Kaggle `contrastive_head.pt` and full per-camera checkpoints)
+- `tests/test_agents.py`: added `test_rapid_frames_do_not_overflow_queue`
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 45 source files
+pytest -q         → 234 passed in 4.95s
+```
+
+---

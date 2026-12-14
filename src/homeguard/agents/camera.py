@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import timedelta
 
 from homeguard.agents.base import BaseAgent
@@ -79,24 +80,40 @@ class CameraAgent(BaseAgent):
             loop=True,  # files restart when they end (for demo looping)
         )
 
+        def _enqueue(item: Frame | None) -> None:
+            """Put item on queue without crashing if full; always deliver None sentinel."""
+            try:
+                queue.put_nowait(item)
+            except asyncio.QueueFull:
+                if item is None:
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                    queue.put_nowait(None)
+
         def _reader_thread() -> None:
             """Blocking frame reader — runs in a thread executor.
 
             Puts frames into the asyncio queue via call_soon_threadsafe so
             the event loop is never touched directly from this thread.
+            Paces when queue nears capacity so fast file playback never drops
+            frames uncontrollably or raises QueueFull.
             Signals end by putting None.
             """
             try:
                 with src.open() as s:
                     for frame in s:
+                        while self._running and queue.qsize() >= 60:
+                            time.sleep(0.01)
                         if not self._running:
                             break
-                        loop.call_soon_threadsafe(queue.put_nowait, frame)
+                        loop.call_soon_threadsafe(_enqueue, frame)
             except Exception:
                 self._log.exception("frame reader thread raised an exception")
             finally:
                 # Always signal the async side that the stream ended.
-                loop.call_soon_threadsafe(queue.put_nowait, None)
+                loop.call_soon_threadsafe(_enqueue, None)
 
         # Launch the blocking reader in the default thread pool executor.
         reader_future = loop.run_in_executor(None, _reader_thread)

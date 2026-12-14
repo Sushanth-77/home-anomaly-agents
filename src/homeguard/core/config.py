@@ -160,6 +160,7 @@ class CameraConfig(BaseModel):
     zones: list[Zone] = Field(default_factory=list)
     lines: list[TripLine] = Field(default_factory=list)
     neighbors: list[Neighbor] = Field(default_factory=list)
+    normality_checkpoint: str | None = None
 
     @field_validator("id")
     @classmethod

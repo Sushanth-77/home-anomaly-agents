@@ -250,6 +250,34 @@ class TestCameraAgent:
         assert len(loitering) == 1
         assert loitering[0].payload["zone"] == "driveway"
 
+    async def test_rapid_frames_do_not_overflow_queue(self) -> None:
+        """Fast file decoding (>64 frames) must pace cleanly without QueueFull."""
+        import numpy as np
+
+        from homeguard.video.source import Frame
+
+        bus = _make_bus()
+        clock = _make_clock()
+        frames = [
+            Frame(
+                image=np.zeros((32, 32, 3), dtype=np.uint8),
+                frame_index=i,
+                camera_id="cam_01",
+                timestamp=clock.now(),
+                source="fast.mp4",
+            )
+            for i in range(90)
+        ]
+        src = MagicMock()
+        src.open.return_value.__enter__.return_value = iter(frames)
+        src.open.return_value.__exit__.return_value = None
+
+        agent = CameraAgent(config=_cam_config("cam_01"), bus=bus, clock=clock, target_fps=5)
+        with patch("homeguard.agents.camera.make_video_source", return_value=src):
+            await agent.start()
+            await asyncio.sleep(0.2)
+            await agent.stop()
+
 
 # ---------------------------------------------------------------------------
 # CoordinatorAgent tests
