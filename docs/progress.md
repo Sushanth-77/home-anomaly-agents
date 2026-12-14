@@ -303,3 +303,21 @@ pytest -q         → 234 passed in 4.95s
 ```
 
 ---
+
+## 2026-12-14 — Per-Camera Calibration CLI & UCF-Crime Burglary Eval
+
+**Goal**: Provide a CPU calibration CLI for per-camera memory banks and a Kaggle notebook to evaluate `contrastive_head.pt` on UCF-Crime `Burglary` without needing the 35 GB training zip.
+
+### Completed
+- `scripts/calibrate_camera.py`: fits `TimeConditionedMemoryBank` (day/night or ablation `--no-time-conditioning`) and `ScoreCalibrator` from normal `.mp4` footage + `contrastive_head.pt`
+- `notebooks/eval_ucf_crime.ipynb`: pulls `Testing_Normal_Videos.zip`, `Burglary/*.mp4`, and `Temporal_Anomaly_Annotation_for_Testing_Videos.txt` via `gdown`, evaluating global vs `2x2` tile + global max ROC-AUC
+- `tests/test_normality.py`: added `test_head_only_checkpoint_loads_into_contrastive_head`
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 45 source files
+pytest -q         → 235 passed in 5.06s
+```
+
+---

@@ -142,6 +142,17 @@ class TestScoreCalibratorAndScorer:
         restored.load_checkpoint(ckpt)
         assert restored.score_frame(weird, DAY).raw_distance == pytest.approx(anom_res.raw_distance)
 
+    def test_head_only_checkpoint_loads_into_contrastive_head(self, tmp_path: Path) -> None:
+        head = ContrastiveHead(in_dim=8, hidden_dim=16, out_dim=4)
+        ckpt_path = tmp_path / "contrastive_head.pt"
+        torch.save({"head_state": head.state_dict(), "in_dim": 8, "out_dim": 4}, ckpt_path)
+
+        loaded = ContrastiveHead(in_dim=8, hidden_dim=16, out_dim=4)
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        loaded.load_state_dict(ckpt["head_state"])
+        x = torch.randn(2, 8)
+        assert torch.allclose(head(x), loaded(x))
+
 
 class TestPerceptionAgentWithNormality:
     async def test_publishes_normality_anomaly_when_flagged(self) -> None:
