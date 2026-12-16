@@ -62,10 +62,10 @@ from homeguard.core.schemas import (
     IncidentState,
 )
 from homeguard.normality import (
-    ContrastiveHead,
     NormalityScorer,
     TimeConditionedMemoryBank,
     TorchvisionEncoder,
+    head_from_checkpoint,
 )
 from homeguard.perception import PerceptionPipeline
 from homeguard.rules import BehaviorRuleEngine
@@ -248,7 +248,8 @@ def _build_normality_scorer(
         return None
 
     encoder = TorchvisionEncoder(pretrained=True)
-    head = ContrastiveHead()
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    head = head_from_checkpoint(ckpt)
     bank = TimeConditionedMemoryBank()
     scorer = NormalityScorer(
         encoder=encoder,
@@ -256,12 +257,8 @@ def _build_normality_scorer(
         memory_bank=bank,
         night_hours=cam.night_hours,
     )
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if "bank_state" in ckpt:
         scorer.load_checkpoint(ckpt_path)
-    else:
-        head.load_state_dict(ckpt["head_state"])
-        head.eval()
     logger.info("Loaded normality checkpoint for %s from %s", cam.id, ckpt_path)
     return scorer
 

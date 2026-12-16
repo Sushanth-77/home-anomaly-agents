@@ -4,6 +4,7 @@ from homeguard.normality.contrastive import (
     ContrastiveHead,
     FrameEncoder,
     TorchvisionEncoder,
+    head_from_checkpoint,
     nt_xent_loss,
 )
 from homeguard.normality.memory_bank import (
@@ -17,6 +18,7 @@ __all__ = [
     "ContrastiveHead",
     "FrameEncoder",
     "TorchvisionEncoder",
+    "head_from_checkpoint",
     "nt_xent_loss",
     "NormalityResult",
     "NormalityScorer",

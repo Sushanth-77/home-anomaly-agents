@@ -35,6 +35,7 @@ from homeguard.normality import (
     NormalityScorer,
     TimeConditionedMemoryBank,
     TorchvisionEncoder,
+    head_from_checkpoint,
 )
 
 # Fixed UTC reference timestamps inside day (14:00) and night (23:00) windows
@@ -75,11 +76,12 @@ def calibrate(args: argparse.Namespace) -> Path:
     cam = matches[0]
 
     encoder = TorchvisionEncoder(pretrained=True)
-    head = ContrastiveHead()
     if args.head_ckpt is not None:
         ckpt = torch.load(args.head_ckpt, map_location="cpu", weights_only=False)
-        head.load_state_dict(ckpt["head_state"])
+        head = head_from_checkpoint(ckpt)
         print(f"Loaded contrastive head from {args.head_ckpt}")
+    else:
+        head = ContrastiveHead()
 
     bank = TimeConditionedMemoryBank(
         max_per_bucket=args.max_per_bucket,

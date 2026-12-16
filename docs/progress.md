@@ -321,3 +321,22 @@ pytest -q         → 235 passed in 5.06s
 ```
 
 ---
+
+## 2026-12-16 — Residual Contrastive Head & Compact UCF Normal Feature Extractor
+
+### Completed
+- `src/homeguard/normality/contrastive.py`: added `residual_alpha` support (`F.normalize(F.normalize(x) + alpha * mlp(x))` when `out_dim == in_dim`) and `head_from_checkpoint()` for backward-compatible loading of legacy `128-D` and residual `576-D` checkpoints
+- `scripts/extract_ucf_features.py`: streams sampled `.mp4` files from local `Training-Normal-Videos-Part-1.zip` (via temp file per video, avoiding 35 GB extraction/upload) and saves compact float16 `(v1, v2, va, scenes)` tensors to `data/ucf_normal_features.pt`
+- `notebooks/train_contrastive_head.ipynb`: added optional `UCF_FEATURES_ID` / `/kaggle/input` loading for `ucf_normal_features.pt` and switched training/export to `ContrastiveHead(in_dim=576, hidden_dim=256, out_dim=576, residual_alpha=0.5)`
+- `notebooks/eval_ucf_crime.ipynb`: loads `ContrastiveHead` dimensions and `residual_alpha` dynamically from checkpoint metadata
+- `scripts/run_demo.py` & `scripts/calibrate_camera.py`: updated to instantiate `ContrastiveHead` via `head_from_checkpoint()`
+- `tests/test_normality.py`: added `test_residual_head_and_head_from_checkpoint`
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 45 source files
+pytest -q         → 236 passed in 5.03s
+```
+
+---

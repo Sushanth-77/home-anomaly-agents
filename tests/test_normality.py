@@ -21,6 +21,7 @@ from homeguard.normality import (
     NormalityScorer,
     ScoreCalibrator,
     TimeConditionedMemoryBank,
+    head_from_checkpoint,
     nt_xent_loss,
 )
 from homeguard.perception.pipeline import PerceptionPipeline
@@ -152,6 +153,35 @@ class TestScoreCalibratorAndScorer:
         loaded.load_state_dict(ckpt["head_state"])
         x = torch.randn(2, 8)
         assert torch.allclose(head(x), loaded(x))
+
+    def test_residual_head_and_head_from_checkpoint(self) -> None:
+        x = torch.randn(3, 8)
+        res_head = ContrastiveHead(in_dim=8, hidden_dim=16, out_dim=8, residual_alpha=0.5)
+        out = res_head(x)
+        assert out.shape == (3, 8)
+        assert torch.allclose(out.norm(dim=-1), torch.ones(3), atol=1e-5)
+
+        res_ckpt = {
+            "head_state": res_head.state_dict(),
+            "in_dim": 8,
+            "hidden_dim": 16,
+            "out_dim": 8,
+            "residual_alpha": 0.5,
+        }
+        restored_res = head_from_checkpoint(res_ckpt)
+        assert restored_res.residual_alpha == pytest.approx(0.5)
+        assert torch.allclose(res_head(x), restored_res(x))
+
+        legacy_head = ContrastiveHead(in_dim=8, hidden_dim=16, out_dim=4)
+        legacy_ckpt = {
+            "head_state": legacy_head.state_dict(),
+            "in_dim": 8,
+            "hidden_dim": 16,
+            "out_dim": 4,
+        }
+        restored_legacy = head_from_checkpoint(legacy_ckpt)
+        assert restored_legacy.residual_alpha == 0.0
+        assert torch.allclose(legacy_head(x), restored_legacy(x))
 
 
 class TestPerceptionAgentWithNormality:

@@ -13,6 +13,7 @@ Design rationale:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Any
 
 import cv2
 import numpy as np
@@ -75,10 +76,24 @@ class TorchvisionEncoder(FrameEncoder):
 
 
 class ContrastiveHead(nn.Module):
-    """2-layer MLP projection head outputting L2-normalised embeddings."""
+    """2-layer MLP projection head outputting L2-normalised embeddings.
 
-    def __init__(self, in_dim: int = 576, hidden_dim: int = 256, out_dim: int = 128) -> None:
+    When residual_alpha > 0 and in_dim == out_dim, blends the frozen backbone
+    features with the learned MLP delta to preserve cross-domain generalisation.
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 576,
+        hidden_dim: int = 256,
+        out_dim: int = 128,
+        residual_alpha: float = 0.0,
+    ) -> None:
         super().__init__()
+        self.in_dim = in_dim
+        self.hidden_dim = hidden_dim
+        self.out_dim = out_dim
+        self.residual_alpha = residual_alpha
         self.net = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
             nn.ReLU(inplace=True),
@@ -88,7 +103,23 @@ class ContrastiveHead(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Project and L2-normalise feature embeddings."""
         projected: torch.Tensor = self.net(x)
+        if self.residual_alpha > 0.0 and self.in_dim == self.out_dim:
+            base = F.normalize(x, dim=-1)
+            return F.normalize(base + self.residual_alpha * projected, dim=-1)
         return F.normalize(projected, dim=-1)
+
+
+def head_from_checkpoint(ckpt: dict[str, Any]) -> ContrastiveHead:
+    """Instantiate and load a ContrastiveHead from a saved checkpoint dict."""
+    head = ContrastiveHead(
+        in_dim=int(ckpt.get("in_dim", 576)),
+        hidden_dim=int(ckpt.get("hidden_dim", 256)),
+        out_dim=int(ckpt.get("out_dim", 128)),
+        residual_alpha=float(ckpt.get("residual_alpha", 0.0)),
+    )
+    head.load_state_dict(ckpt["head_state"])
+    head.eval()
+    return head
 
 
 def nt_xent_loss(z1: torch.Tensor, z2: torch.Tensor, temperature: float = 0.1) -> torch.Tensor:
