@@ -45,7 +45,7 @@ class TestWebApp:
     def test_start_live_and_delete_camera(self, tmp_path: Path) -> None:
         manager = WebRuntimeManager(normality_ckpt=None, upload_dir=tmp_path / "uploads")
 
-        async def _fake_start(cfg: CameraConfig) -> CameraSession:
+        async def _fake_start(cfg: CameraConfig, **_kwargs: object) -> CameraSession:
             sess = _make_fake_session(cfg.id, cfg.source, cfg.location)
             manager.sessions[cfg.id] = sess
             return sess
@@ -76,7 +76,7 @@ class TestWebApp:
     def test_upload_video_saves_file_and_rejects_bad_ext(self, tmp_path: Path) -> None:
         manager = WebRuntimeManager(normality_ckpt=None, upload_dir=tmp_path / "uploads")
 
-        async def _fake_start(cfg: CameraConfig) -> CameraSession:
+        async def _fake_start(cfg: CameraConfig, **_kwargs: object) -> CameraSession:
             sess = _make_fake_session(cfg.id, cfg.source, cfg.location)
             manager.sessions[cfg.id] = sess
             return sess

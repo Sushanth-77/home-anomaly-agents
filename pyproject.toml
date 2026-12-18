@@ -17,6 +17,7 @@ dependencies = [
     "fastapi>=0.168.3",
     "uvicorn>=0.58.0",
     "python-multipart>=0.0.36",
+    "websockets>=17.4",
 ]
 
 # Dev dependencies are in [dependency-groups] (PEP 735) so that

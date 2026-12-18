@@ -171,6 +171,7 @@
       <form id="upload-form" class="form-row">
         <input type="file" id="upload-file" accept=".mp4,.avi,.mkv,.mov,.webm" required />
         <input type="text" id="upload-id" placeholder="Camera ID (optional)" />
+        <input type="text" id="upload-dwell" placeholder="Dwell s" value="6" title="Loitering threshold (seconds)" style="max-width:75px;" />
         <button type="submit">Upload &amp; Analyze</button>
       </form>
       <div id="upload-msg" class="msg"></div>
@@ -297,9 +298,7 @@
         const res = await fetch("/api/state");
         if (!res.ok) return;
         const snap = await res.json();
-        state.cameras = {};
-        for (const c of snap.cameras || []) state.cameras[c.id] = c;
-        renderCameras();
+        applySnapshot(snap);
       } catch (_) {}
     }
 
@@ -336,6 +335,7 @@
       const form = new FormData();
       form.append("file", fileInput.files[0]);
       form.append("camera_id", document.getElementById("upload-id").value);
+      form.append("dwell_seconds", document.getElementById("upload-dwell").value || "6");
       const res = await fetch("/api/cameras/upload", { method: "POST", body: form });
       const data = await res.json();
       msg.textContent = res.ok ? `Analyzing ${data.camera.id}` : (data.detail || "Upload failed");

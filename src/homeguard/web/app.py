@@ -26,6 +26,7 @@ class LiveCameraRequest(BaseModel):
     camera_id: str = Field(..., min_length=1, max_length=64)
     source: str = Field(default="0", min_length=1)
     location: str = Field(default="Live Camera")
+    dwell_seconds: float = Field(default=6.0, ge=1.0, le=300.0)
 
 
 def _sanitize_camera_id(raw: str) -> str:
@@ -64,7 +65,7 @@ def create_app(
     async def start_live_camera(req: LiveCameraRequest) -> dict[str, Any]:
         cam_id = _sanitize_camera_id(req.camera_id)
         cfg = CameraConfig(id=cam_id, source=req.source.strip(), location=req.location.strip())
-        session = await runtime.start_camera(cfg)
+        session = await runtime.start_camera(cfg, dwell_seconds=req.dwell_seconds)
         return {"status": "started", "camera": runtime._serialize_session(session)}
 
     @app.post("/api/cameras/upload")
@@ -72,6 +73,7 @@ def create_app(
         file: Annotated[UploadFile, File(...)],
         camera_id: Annotated[str, Form()] = "",
         location: Annotated[str, Form()] = "Uploaded Video",
+        dwell_seconds: Annotated[float, Form()] = 6.0,
     ) -> dict[str, Any]:
         filename = Path(file.filename or "upload.mp4").name
         suffix = Path(filename).suffix.lower()
@@ -91,7 +93,7 @@ def create_app(
         dest.write_bytes(data)
 
         cfg = CameraConfig(id=cam_id, source=str(dest), location=location.strip() or filename)
-        session = await runtime.start_camera(cfg)
+        session = await runtime.start_camera(cfg, dwell_seconds=dwell_seconds)
         return {"status": "started", "camera": runtime._serialize_session(session)}
 
     @app.delete("/api/cameras/{camera_id}")

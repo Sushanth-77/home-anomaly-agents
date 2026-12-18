@@ -17,7 +17,7 @@ from homeguard.agents.coordinator import CoordinatorAgent
 from homeguard.agents.perception_camera import PerceptionCameraAgent
 from homeguard.core.bus import AsyncMessageBus
 from homeguard.core.clock import RealClock
-from homeguard.core.config import CameraConfig, CoordinatorConfig
+from homeguard.core.config import CameraConfig, CoordinatorConfig, Zone
 from homeguard.core.schemas import Envelope, EventType
 from homeguard.normality import (
     NormalityScorer,
@@ -26,7 +26,7 @@ from homeguard.normality import (
     head_from_checkpoint,
 )
 from homeguard.perception import IoUTracker, PerceptionPipeline, PersonDetector
-from homeguard.rules import BehaviorRuleEngine
+from homeguard.rules import BehaviorRuleEngine, RuleConfig
 from homeguard.video.source import Frame
 
 logger = logging.getLogger("homeguard.web")
@@ -38,17 +38,19 @@ def _draw_overlay(
     tracks: list[Any],
     normality_score: float | None,
     is_anomaly: bool,
+    active_alert: str | None = None,
 ) -> np.ndarray:
-    """Draw bounding boxes, track IDs, and normality status onto a BGR frame copy."""
+    """Draw bounding boxes, track IDs, and alert status onto a BGR frame copy."""
     canvas = image.copy()
     h, w = canvas.shape[:2]
+    flagged = is_anomaly or active_alert is not None
 
     for trk in tracks:
         x1 = int(trk.bbox[0] * w)
         y1 = int(trk.bbox[1] * h)
         x2 = int(trk.bbox[2] * w)
         y2 = int(trk.bbox[3] * h)
-        color = (0, 60, 255) if is_anomaly else (40, 220, 120)
+        color = (0, 60, 255) if flagged else (40, 220, 120)
         cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
         label = f"ID:{trk.track_id} {trk.confidence:.2f}"
         cv2.putText(
@@ -65,9 +67,11 @@ def _draw_overlay(
     banner = f"{camera_id} | people:{len(tracks)}"
     if normality_score is not None:
         banner += f" | norm:{normality_score:.2f}"
-    if is_anomaly:
+    if active_alert:
+        banner += f" [{active_alert.upper()}]"
+    elif is_anomaly:
         banner += " [ANOMALY]"
-    bg_color = (20, 20, 180) if is_anomaly else (25, 30, 40)
+    bg_color = (20, 20, 180) if flagged else (25, 30, 40)
     cv2.rectangle(canvas, (8, 8), (min(w - 8, 430), 36), bg_color, -1)
     cv2.putText(
         canvas,
@@ -92,11 +96,14 @@ class WebCameraAgent(PerceptionCameraAgent):
         self.last_normality_score: float | None = None
         self.last_is_anomaly: bool = False
         self.last_people_count: int = 0
+        self.last_alert: str | None = None
 
     async def _on_frame(self, frame: Frame) -> None:
         await super()._on_frame(frame)
         self.frames_processed += 1
         self.last_people_count = len(self.last_tracks)
+        if not self.last_tracks:
+            self.last_alert = None
         if self.last_normality_result is not None:
             self.last_normality_score = self.last_normality_result.calibrated_score
             self.last_is_anomaly = self.last_normality_result.is_anomaly
@@ -108,6 +115,7 @@ class WebCameraAgent(PerceptionCameraAgent):
             self.last_tracks,
             self.last_normality_score,
             self.last_is_anomaly,
+            self.last_alert,
         )
         ok, buf = await asyncio.to_thread(
             cv2.imencode, ".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
@@ -206,13 +214,28 @@ class WebRuntimeManager:
             scorer.load_checkpoint(self.normality_ckpt)
         return scorer
 
-    async def start_camera(self, config: CameraConfig) -> CameraSession:
+    async def start_camera(self, config: CameraConfig, dwell_seconds: float = 6.0) -> CameraSession:
         """Start (or replace) a CameraAgent for a webcam, RTSP URL, or video file."""
         if config.id in self.sessions:
             await self.stop_camera(config.id)
 
+        if not config.zones:
+            config = config.model_copy(
+                update={
+                    "zones": [
+                        Zone(
+                            name="monitored_area",
+                            polygon=[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                        )
+                    ]
+                }
+            )
+
         pipeline = PerceptionPipeline(detector=PersonDetector(), tracker=IoUTracker())
-        rule_engine = BehaviorRuleEngine(config)
+        rule_engine = BehaviorRuleEngine(
+            config,
+            rule_config=RuleConfig(loiter_dwell_seconds=max(1.0, dwell_seconds)),
+        )
         scorer = self._build_scorer(config)
 
         agent = WebCameraAgent(
@@ -264,8 +287,20 @@ class WebRuntimeManager:
     async def _on_event(self, env: Envelope) -> None:
         payload = dict(env.payload)
         self.events.appendleft(payload)
-        # Skip noisy per-frame person_detected on WebSocket unless needed; keep anomalies/lifecycle
-        if payload.get("event_type") != EventType.PERSON_DETECTED.value:
+        etype = payload.get("event_type")
+        if etype in {
+            EventType.LOITERING.value,
+            EventType.WALL_CLIMB.value,
+            EventType.NIGHT_PRESENCE.value,
+            EventType.ENTRY_WRONG_ROUTE.value,
+            EventType.NORMALITY_ANOMALY.value,
+        }:
+            sess = self.sessions.get(str(payload.get("camera_id", "")))
+            if sess is not None:
+                sess.agent.last_alert = str(etype)
+                sess.agent.last_is_anomaly = True
+        # Skip noisy per-frame person_detected on WebSocket; keep anomalies/lifecycle
+        if etype != EventType.PERSON_DETECTED.value:
             await self._broadcast({"type": "event", "event": payload})
 
     async def _on_incident(self, env: Envelope) -> None:
