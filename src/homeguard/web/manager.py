@@ -86,15 +86,37 @@ def _draw_overlay(
     return canvas
 
 
+@dataclass(frozen=True)
+class RecordedFrame:
+    """Single annotated frame stored for frame-by-frame review of uploaded videos."""
+
+    index: int
+    jpeg: bytes
+    people_count: int
+    normality_score: float | None
+    is_anomaly: bool
+    alert: str | None
+
+
 class WebCameraAgent(PerceptionCameraAgent):
     """PerceptionCameraAgent that keeps an annotated JPEG frame for MJPEG streaming."""
 
-    def __init__(self, *args: Any, detect_stride: int = 3, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        detect_stride: int = 3,
+        record_frames: bool = False,
+        max_recorded_frames: int = 1800,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._detect_stride = max(1, detect_stride)
+        self._record_frames = record_frames
+        self._max_recorded_frames = max_recorded_frames
         self._raw_frame_count: int = 0
         self.latest_jpeg: bytes | None = None
         self.frame_seq: int = 0
+        self.recorded_frames: list[RecordedFrame] = []
         self.frames_processed: int = 0
         self.last_normality_score: float | None = None
         self.last_is_anomaly: bool = False
@@ -127,8 +149,20 @@ class WebCameraAgent(PerceptionCameraAgent):
             cv2.imencode, ".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
         )
         if ok:
-            self.latest_jpeg = buf.tobytes()
+            jpeg_bytes = buf.tobytes()
+            self.latest_jpeg = jpeg_bytes
             self.frame_seq += 1
+            if self._record_frames and len(self.recorded_frames) < self._max_recorded_frames:
+                self.recorded_frames.append(
+                    RecordedFrame(
+                        index=len(self.recorded_frames),
+                        jpeg=jpeg_bytes,
+                        people_count=self.last_people_count,
+                        normality_score=self.last_normality_score,
+                        is_anomaly=self.last_is_anomaly,
+                        alert=self.last_alert,
+                    )
+                )
 
 
 @dataclass
@@ -138,6 +172,7 @@ class CameraSession:
     config: CameraConfig
     agent: WebCameraAgent
     task: asyncio.Task[None] | None = None
+    mode: str = "live"  # "live" (MJPEG) | "review" (frame-by-frame scrubber)
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -223,7 +258,12 @@ class WebRuntimeManager:
             scorer.load_checkpoint(self.normality_ckpt)
         return scorer
 
-    async def start_camera(self, config: CameraConfig, dwell_seconds: float = 6.0) -> CameraSession:
+    async def start_camera(
+        self,
+        config: CameraConfig,
+        dwell_seconds: float = 6.0,
+        mode: str = "live",
+    ) -> CameraSession:
         """Start (or replace) a CameraAgent for a webcam, RTSP URL, or video file."""
         if config.id in self.sessions:
             await self.stop_camera(config.id)
@@ -247,19 +287,22 @@ class WebRuntimeManager:
         )
         scorer = self._build_scorer(config)
 
+        is_review = mode == "review"
         agent = WebCameraAgent(
             config=config,
             bus=self.bus,
             clock=self.clock,
             pipeline=pipeline,
             target_fps=self.target_fps,
+            loop_source=not is_review,
             detect_stride=self.detect_stride,
+            record_frames=is_review,
             rule_engine=rule_engine,
             normality_scorer=scorer,
         )
         await self.coordinator.register_camera(config)
         task = asyncio.create_task(agent.start())
-        session = CameraSession(config=config, agent=agent, task=task)
+        session = CameraSession(config=config, agent=agent, task=task, mode=mode)
         self.sessions[config.id] = session
         await self._broadcast({"type": "camera_added", "camera": self._serialize_session(session)})
         return session
@@ -325,6 +368,8 @@ class WebRuntimeManager:
             "id": session.config.id,
             "location": session.config.location,
             "source": session.config.source,
+            "mode": session.mode,
+            "total_frames": len(session.agent.recorded_frames),
             "frames_processed": session.agent.frames_processed,
             "people_count": session.agent.last_people_count,
             "normality_score": session.agent.last_normality_score,

@@ -125,6 +125,42 @@
       color: var(--muted);
       border-top: 1px solid var(--border);
     }
+    .review-controls {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      background: #10141b;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .review-scrub {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .review-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.78rem;
+    }
+    .review-btns { display: flex; gap: 6px; align-items: center; }
+    .review-btns button {
+      background: #21262d;
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      font-size: 0.78rem;
+    }
+    .review-btns select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 6px;
+      font-size: 0.78rem;
+    }
     .side-col { display: flex; flex-direction: column; gap: 16px; }
     .feed-list { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
     .feed-item {
@@ -204,7 +240,80 @@
   </section>
 
   <script>
-    const state = { cameras: {}, incidents: {}, events: [] };
+    const state = { cameras: {}, incidents: {}, events: [], players: {} };
+
+    function ensurePlayer(camId) {
+      if (!state.players[camId]) {
+        state.players[camId] = { idx: 0, total: 0, playing: true, speed: 0.25, fps: 15, timer: null };
+      }
+      return state.players[camId];
+    }
+
+    function showReviewFrame(camId, idx) {
+      const p = ensurePlayer(camId);
+      if (p.total <= 0) return;
+      p.idx = Math.max(0, Math.min(p.total - 1, idx));
+      const card = document.querySelector(`.cam-card[data-cam-id="${camId}"]`);
+      if (!card) return;
+      const img = card.querySelector(".cam-stream");
+      const scrub = card.querySelector(".review-scrub");
+      const label = card.querySelector(".review-label");
+      img.src = `/api/cameras/${encodeURIComponent(camId)}/frame/${p.idx}`;
+      if (scrub) {
+        scrub.max = Math.max(0, p.total - 1);
+        scrub.value = p.idx;
+      }
+      if (label) {
+        label.textContent = `Frame ${p.idx + 1} / ${p.total}`;
+      }
+    }
+
+    function schedulePlayerTick(camId) {
+      const p = ensurePlayer(camId);
+      if (p.timer) { clearInterval(p.timer); p.timer = null; }
+      if (!p.playing) return;
+      const intervalMs = Math.max(30, Math.round(1000 / (p.fps * p.speed)));
+      p.timer = setInterval(() => {
+        if (!state.cameras[camId]) { clearInterval(p.timer); p.timer = null; return; }
+        if (p.total <= 0) return;
+        if (p.idx + 1 < p.total) {
+          showReviewFrame(camId, p.idx + 1);
+        }
+      }, intervalMs);
+    }
+
+    function togglePlay(camId) {
+      const p = ensurePlayer(camId);
+      p.playing = !p.playing;
+      const btn = document.querySelector(`.cam-card[data-cam-id="${camId}"] .play-btn`);
+      if (btn) btn.textContent = p.playing ? "Pause" : "Play";
+      if (p.playing && p.idx >= p.total - 1) p.idx = 0;
+      schedulePlayerTick(camId);
+    }
+
+    function stepFrame(camId, delta) {
+      const p = ensurePlayer(camId);
+      p.playing = false;
+      const btn = document.querySelector(`.cam-card[data-cam-id="${camId}"] .play-btn`);
+      if (btn) btn.textContent = "Play";
+      schedulePlayerTick(camId);
+      showReviewFrame(camId, p.idx + delta);
+    }
+
+    function setSpeed(camId, val) {
+      const p = ensurePlayer(camId);
+      p.speed = parseFloat(val) || 0.25;
+      schedulePlayerTick(camId);
+    }
+
+    function onScrub(camId, val) {
+      const p = ensurePlayer(camId);
+      p.playing = false;
+      const btn = document.querySelector(`.cam-card[data-cam-id="${camId}"] .play-btn`);
+      if (btn) btn.textContent = "Play";
+      schedulePlayerTick(camId);
+      showReviewFrame(camId, parseInt(val, 10) || 0);
+    }
 
     function renderCameras() {
       const grid = document.getElementById("cam-grid");
@@ -214,24 +323,56 @@
         grid.innerHTML = '<div class="empty">No active cameras yet. Start your webcam or upload a video above.</div>';
         return;
       }
-      // Preserve active MJPEG <img> tags by updating only stats when card exists
       const existingIds = new Set([...grid.querySelectorAll(".cam-card")].map(el => el.dataset.camId));
       const desiredIds = new Set(cams.map(c => c.id));
       if (existingIds.size !== desiredIds.size || [...existingIds].some(id => !desiredIds.has(id))) {
-        grid.innerHTML = cams.map(c => `
-          <div class="cam-card ${c.is_anomaly ? "anomaly" : ""}" data-cam-id="${c.id}">
-            <div class="cam-head">
-              <div><strong>${c.id}</strong> <span>(${c.location})</span></div>
-              <button class="danger" onclick="stopCamera('${c.id}')">Stop</button>
+        grid.innerHTML = cams.map(c => {
+          const isReview = c.mode === "review";
+          const mediaHtml = isReview
+            ? `<img class="cam-stream" alt="${c.id} frame" />
+               <div class="review-controls">
+                 <input class="review-scrub" type="range" min="0" max="${Math.max(0, (c.total_frames || 1) - 1)}" value="0"
+                        oninput="onScrub('${c.id}', this.value)" />
+                 <div class="review-bar">
+                   <div class="review-btns">
+                     <button type="button" onclick="stepFrame('${c.id}', -1)" title="Previous Frame">&#9664; Prev</button>
+                     <button type="button" class="play-btn" onclick="togglePlay('${c.id}')">Pause</button>
+                     <button type="button" onclick="stepFrame('${c.id}', 1)" title="Next Frame">Next &#9654;</button>
+                     <select onchange="setSpeed('${c.id}', this.value)" title="Playback Speed">
+                       <option value="0.1">0.1x (Very Slow)</option>
+                       <option value="0.25" selected>0.25x (Slow-Mo)</option>
+                       <option value="0.5">0.5x</option>
+                       <option value="1">1x</option>
+                       <option value="2">2x</option>
+                     </select>
+                   </div>
+                   <span class="review-label">Frame 0 / ${c.total_frames || 0}</span>
+                 </div>
+               </div>`
+            : `<img class="cam-stream" src="/api/cameras/${encodeURIComponent(c.id)}/stream" alt="${c.id} stream" />`;
+          return `
+            <div class="cam-card ${c.is_anomaly ? "anomaly" : ""}" data-cam-id="${c.id}">
+              <div class="cam-head">
+                <div><strong>${c.id}</strong> <span>(${c.location})</span></div>
+                <button class="danger" onclick="stopCamera('${c.id}')">Stop</button>
+              </div>
+              ${mediaHtml}
+              <div class="cam-foot">
+                <span class="cam-people">People: ${c.people_count}</span>
+                <span class="cam-norm">Normality: ${c.normality_score !== null ? c.normality_score.toFixed(2) : "n/a"}</span>
+                <span class="cam-frames">Frames: ${c.total_frames || c.frames_processed}</span>
+              </div>
             </div>
-            <img class="cam-stream" src="/api/cameras/${encodeURIComponent(c.id)}/stream" alt="${c.id} stream" />
-            <div class="cam-foot">
-              <span class="cam-people">People: ${c.people_count}</span>
-              <span class="cam-norm">Normality: ${c.normality_score !== null ? c.normality_score.toFixed(2) : "n/a"}</span>
-              <span class="cam-frames">Frames: ${c.frames_processed}</span>
-            </div>
-          </div>
-        `).join("");
+          `;
+        }).join("");
+        for (const c of cams) {
+          if (c.mode === "review") {
+            const p = ensurePlayer(c.id);
+            p.total = c.total_frames || 0;
+            if (p.total > 0) showReviewFrame(c.id, p.idx);
+            schedulePlayerTick(c.id);
+          }
+        }
       } else {
         for (const c of cams) {
           const card = grid.querySelector(`.cam-card[data-cam-id="${c.id}"]`);
@@ -240,7 +381,15 @@
           card.querySelector(".cam-people").textContent = `People: ${c.people_count}`;
           card.querySelector(".cam-norm").textContent =
             `Normality: ${c.normality_score !== null ? c.normality_score.toFixed(2) : "n/a"}`;
-          card.querySelector(".cam-frames").textContent = `Frames: ${c.frames_processed}`;
+          card.querySelector(".cam-frames").textContent = `Frames: ${c.total_frames || c.frames_processed}`;
+          if (c.mode === "review") {
+            const p = ensurePlayer(c.id);
+            const prevTotal = p.total;
+            p.total = c.total_frames || 0;
+            const scrub = card.querySelector(".review-scrub");
+            if (scrub) scrub.max = Math.max(0, p.total - 1);
+            if (prevTotal === 0 && p.total > 0) showReviewFrame(c.id, 0);
+          }
         }
       }
     }

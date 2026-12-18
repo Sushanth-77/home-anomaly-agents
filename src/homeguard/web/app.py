@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from homeguard.core.config import CameraConfig
@@ -93,7 +93,7 @@ def create_app(
         dest.write_bytes(data)
 
         cfg = CameraConfig(id=cam_id, source=str(dest), location=location.strip() or filename)
-        session = await runtime.start_camera(cfg, dwell_seconds=dwell_seconds)
+        session = await runtime.start_camera(cfg, dwell_seconds=dwell_seconds, mode="review")
         return {"status": "started", "camera": runtime._serialize_session(session)}
 
     @app.delete("/api/cameras/{camera_id}")
@@ -125,6 +125,39 @@ def create_app(
             _mjpeg(),
             media_type="multipart/x-mixed-replace; boundary=frame",
         )
+
+    @app.get("/api/cameras/{camera_id}/frames")
+    async def list_recorded_frames(camera_id: str) -> dict[str, Any]:
+        session = runtime.sessions.get(camera_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found.")
+        frames = session.agent.recorded_frames
+        return {
+            "camera_id": camera_id,
+            "total_frames": len(frames),
+            "processing": session.agent.is_running,
+            "fps": runtime.target_fps,
+            "frames": [
+                {
+                    "index": f.index,
+                    "people_count": f.people_count,
+                    "normality_score": f.normality_score,
+                    "is_anomaly": f.is_anomaly,
+                    "alert": f.alert,
+                }
+                for f in frames
+            ],
+        }
+
+    @app.get("/api/cameras/{camera_id}/frame/{frame_idx}")
+    async def get_recorded_frame(camera_id: str, frame_idx: int) -> Response:
+        session = runtime.sessions.get(camera_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found.")
+        frames = session.agent.recorded_frames
+        if frame_idx < 0 or frame_idx >= len(frames):
+            raise HTTPException(status_code=404, detail=f"Frame {frame_idx} out of range.")
+        return Response(content=frames[frame_idx].jpeg, media_type="image/jpeg")
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:

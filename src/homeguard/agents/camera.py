@@ -55,10 +55,12 @@ class CameraAgent(BaseAgent):
         bus: MessageBus,
         clock: Clock,
         target_fps: int = 5,
+        loop_source: bool = True,
     ) -> None:
         super().__init__(agent_id=config.id, bus=bus, clock=clock)
         self._config = config
         self._target_fps = max(1, target_fps)
+        self._loop_source = loop_source
 
     # ------------------------------------------------------------------
     # Main loop
@@ -77,7 +79,7 @@ class CameraAgent(BaseAgent):
             source=self._config.source,
             camera_id=self._config.id,
             clock=self._clock,
-            loop=True,  # files restart when they end (for demo looping)
+            loop=self._loop_source,
         )
 
         def _enqueue(item: Frame | None) -> None:

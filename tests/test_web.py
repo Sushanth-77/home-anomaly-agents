@@ -9,10 +9,12 @@ from fastapi.testclient import TestClient
 
 from homeguard.core.config import CameraConfig
 from homeguard.web import WebRuntimeManager, create_app
-from homeguard.web.manager import CameraSession
+from homeguard.web.manager import CameraSession, RecordedFrame
 
 
-def _make_fake_session(cam_id: str, source: str, location: str) -> CameraSession:
+def _make_fake_session(
+    cam_id: str, source: str, location: str, mode: str = "live"
+) -> CameraSession:
     agent = MagicMock()
     agent.stop = AsyncMock()
     agent.frames_processed = 0
@@ -21,9 +23,20 @@ def _make_fake_session(cam_id: str, source: str, location: str) -> CameraSession
     agent.last_is_anomaly = False
     agent.is_running = True
     agent.latest_jpeg = None
+    agent.recorded_frames = [
+        RecordedFrame(
+            index=0,
+            jpeg=b"\xff\xd8\xff\xd9",
+            people_count=1,
+            normality_score=0.42,
+            is_anomaly=False,
+            alert=None,
+        )
+    ]
     return CameraSession(
         config=CameraConfig(id=cam_id, source=source, location=location),
         agent=agent,
+        mode=mode,
     )
 
 
@@ -76,8 +89,10 @@ class TestWebApp:
     def test_upload_video_saves_file_and_rejects_bad_ext(self, tmp_path: Path) -> None:
         manager = WebRuntimeManager(normality_ckpt=None, upload_dir=tmp_path / "uploads")
 
-        async def _fake_start(cfg: CameraConfig, **_kwargs: object) -> CameraSession:
-            sess = _make_fake_session(cfg.id, cfg.source, cfg.location)
+        async def _fake_start(
+            cfg: CameraConfig, *, mode: str = "live", **_kwargs: object
+        ) -> CameraSession:
+            sess = _make_fake_session(cfg.id, cfg.source, cfg.location, mode=mode)
             manager.sessions[cfg.id] = sess
             return sess
 
@@ -99,4 +114,13 @@ class TestWebApp:
             )
             assert good.status_code == 200
             assert good.json()["camera"]["id"] == "clip_cam"
+            assert good.json()["camera"]["mode"] == "review"
             assert (tmp_path / "uploads" / "clip_cam.mp4").read_bytes() == b"fake-mp4-bytes"
+
+            frames_res = client.get("/api/cameras/clip_cam/frames")
+            assert frames_res.status_code == 200
+            assert frames_res.json()["total_frames"] == 1
+
+            frame_res = client.get("/api/cameras/clip_cam/frame/0")
+            assert frame_res.status_code == 200
+            assert frame_res.content == b"\xff\xd8\xff\xd9"
