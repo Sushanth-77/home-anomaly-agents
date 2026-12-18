@@ -355,3 +355,22 @@ pytest -q         → 237 passed in 5.31s
 ```
 
 ---
+
+## 2026-12-18 — HomeGuard Live Camera & Video Upload Web Dashboard
+
+### Completed
+- Added `fastapi`, `uvicorn`, and `python-multipart` dependencies via `uv`
+- `src/homeguard/agents/perception_camera.py`: exposed `last_tracks` and `last_normality_result` for downstream UI rendering without duplicating detection logic
+- `src/homeguard/web/manager.py`: `WebRuntimeManager` + `WebCameraAgent` bridging live webcam/RTSP/uploaded videos with `PerceptionPipeline`, `BehaviorRuleEngine`, `NormalityScorer`, `CoordinatorAgent`, MJPEG frame encoding, and WebSocket event broadcasting
+- `src/homeguard/web/app.py` & `src/homeguard/web/static/index.html`: FastAPI dashboard with `GET /`, `GET /api/state`, `POST /api/cameras/live`, `POST /api/cameras/upload`, `DELETE /api/cameras/{id}`, `GET /api/cameras/{id}/stream`, and `WS /ws`
+- `scripts/run_web.py`: CLI entrypoint to launch the dashboard
+- `tests/test_web.py`: FastAPI `TestClient` tests for dashboard, live camera start/stop, and video upload validation
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 49 source files
+pytest -q         → 240 passed in 5.41s
+```
+
+---

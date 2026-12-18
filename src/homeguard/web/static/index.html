@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HomeGuard — Multi-Camera Anomaly Monitor</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #2a313c;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      padding: 20px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+    .brand h1 { font-size: 1.35rem; font-weight: 700; }
+    .brand p { font-size: 0.85rem; color: var(--muted); }
+    .status-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .pill {
+      font-size: 0.78rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); border-color: rgba(34,197,94,0.4); }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card h2 { font-size: 1rem; margin-bottom: 10px; }
+    .form-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    input[type="text"], input[type="file"] {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      flex: 1;
+      min-width: 110px;
+    }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { opacity: 0.9; }
+    button.danger { background: var(--danger); padding: 5px 10px; font-size: 0.78rem; }
+    .msg { font-size: 0.8rem; color: var(--muted); margin-top: 8px; min-height: 18px; }
+    .main-grid {
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 20px;
+    }
+    @media (max-width: 960px) { .main-grid { grid-template-columns: 1fr; } }
+    .cam-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+    }
+    .cam-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .cam-card.anomaly { border-color: var(--danger); box-shadow: 0 0 0 1px rgba(239,68,68,0.4); }
+    .cam-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .cam-head strong { font-size: 0.92rem; }
+    .cam-head span { font-size: 0.78rem; color: var(--muted); }
+    .cam-stream {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: contain;
+      background: #05070a;
+      display: block;
+    }
+    .cam-foot {
+      display: flex;
+      justify-content: space-between;
+      padding: 8px 14px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+    }
+    .side-col { display: flex; flex-direction: column; gap: 16px; }
+    .feed-list { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .feed-item {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 0.8rem;
+    }
+    .feed-item.ESCALATED, .feed-item.anomaly { border-left: 3px solid var(--danger); }
+    .feed-item.OPEN { border-left: 3px solid var(--warn); }
+    .feed-item.RESOLVED { border-left: 3px solid var(--ok); }
+    .meta { color: var(--muted); font-size: 0.74rem; margin-top: 3px; }
+    .empty { color: var(--muted); font-size: 0.85rem; padding: 14px 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>HomeGuard Multi-Camera Monitor</h1>
+      <p>Per-camera perception + behavior rules + contrastive normality + coordinator</p>
+    </div>
+    <div class="status-row">
+      <span id="ws-pill" class="pill">WS: connecting...</span>
+      <span id="head-pill" class="pill">Normality Head: checking...</span>
+      <span id="cam-count-pill" class="pill">Cameras: 0</span>
+    </div>
+  </header>
+
+  <section class="controls">
+    <div class="card">
+      <h2>Start Live Camera / RTSP</h2>
+      <form id="live-form" class="form-row">
+        <input type="text" id="live-id" placeholder="Camera ID" value="cam_live" required />
+        <input type="text" id="live-source" placeholder="0 or rtsp://..." value="0" required />
+        <input type="text" id="live-loc" placeholder="Location" value="Live Webcam" />
+        <button type="submit">Start Live</button>
+      </form>
+      <div id="live-msg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <h2>Upload Video for Detection</h2>
+      <form id="upload-form" class="form-row">
+        <input type="file" id="upload-file" accept=".mp4,.avi,.mkv,.mov,.webm" required />
+        <input type="text" id="upload-id" placeholder="Camera ID (optional)" />
+        <button type="submit">Upload &amp; Analyze</button>
+      </form>
+      <div id="upload-msg" class="msg"></div>
+    </div>
+  </section>
+
+  <section class="main-grid">
+    <div>
+      <h2 style="font-size:1rem;margin-bottom:12px;">Active Camera Feeds</h2>
+      <div id="cam-grid" class="cam-grid">
+        <div class="empty">No active cameras yet. Start your webcam or upload a video above.</div>
+      </div>
+    </div>
+
+    <div class="side-col">
+      <div class="card">
+        <h2>Coordinator Incidents</h2>
+        <div id="incidents-list" class="feed-list">
+          <div class="empty">No incidents recorded yet.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Recent Anomaly &amp; System Events</h2>
+        <div id="events-list" class="feed-list">
+          <div class="empty">Waiting for events...</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <script>
+    const state = { cameras: {}, incidents: {}, events: [] };
+
+    function renderCameras() {
+      const grid = document.getElementById("cam-grid");
+      const cams = Object.values(state.cameras);
+      document.getElementById("cam-count-pill").textContent = `Cameras: ${cams.length}`;
+      if (!cams.length) {
+        grid.innerHTML = '<div class="empty">No active cameras yet. Start your webcam or upload a video above.</div>';
+        return;
+      }
+      // Preserve active MJPEG <img> tags by updating only stats when card exists
+      const existingIds = new Set([...grid.querySelectorAll(".cam-card")].map(el => el.dataset.camId));
+      const desiredIds = new Set(cams.map(c => c.id));
+      if (existingIds.size !== desiredIds.size || [...existingIds].some(id => !desiredIds.has(id))) {
+        grid.innerHTML = cams.map(c => `
+          <div class="cam-card ${c.is_anomaly ? "anomaly" : ""}" data-cam-id="${c.id}">
+            <div class="cam-head">
+              <div><strong>${c.id}</strong> <span>(${c.location})</span></div>
+              <button class="danger" onclick="stopCamera('${c.id}')">Stop</button>
+            </div>
+            <img class="cam-stream" src="/api/cameras/${encodeURIComponent(c.id)}/stream" alt="${c.id} stream" />
+            <div class="cam-foot">
+              <span class="cam-people">People: ${c.people_count}</span>
+              <span class="cam-norm">Normality: ${c.normality_score !== null ? c.normality_score.toFixed(2) : "n/a"}</span>
+              <span class="cam-frames">Frames: ${c.frames_processed}</span>
+            </div>
+          </div>
+        `).join("");
+      } else {
+        for (const c of cams) {
+          const card = grid.querySelector(`.cam-card[data-cam-id="${c.id}"]`);
+          if (!card) continue;
+          card.classList.toggle("anomaly", Boolean(c.is_anomaly));
+          card.querySelector(".cam-people").textContent = `People: ${c.people_count}`;
+          card.querySelector(".cam-norm").textContent =
+            `Normality: ${c.normality_score !== null ? c.normality_score.toFixed(2) : "n/a"}`;
+          card.querySelector(".cam-frames").textContent = `Frames: ${c.frames_processed}`;
+        }
+      }
+    }
+
+    function renderIncidents() {
+      const box = document.getElementById("incidents-list");
+      const items = Object.values(state.incidents).reverse();
+      if (!items.length) {
+        box.innerHTML = '<div class="empty">No incidents recorded yet.</div>';
+        return;
+      }
+      box.innerHTML = items.map(inc => `
+        <div class="feed-item ${inc.state || ""}">
+          <div><strong>[${inc.state}]</strong> Severity ${(inc.severity || 0).toFixed(2)} — ${(inc.cameras || []).join(", ")}</div>
+          <div>${inc.summary || "Incident active"}</div>
+          <div class="meta">Events: ${(inc.events || []).length}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderEvents() {
+      const box = document.getElementById("events-list");
+      if (!state.events.length) {
+        box.innerHTML = '<div class="empty">Waiting for events...</div>';
+        return;
+      }
+      box.innerHTML = state.events.slice(0, 40).map(ev => `
+        <div class="feed-item ${ev.event_type === "normality_anomaly" || ev.event_type === "wall_climb" || ev.event_type === "loitering" ? "anomaly" : ""}">
+          <div><strong>${ev.camera_id}</strong> — ${ev.event_type} (score ${(ev.score || 0).toFixed(2)})</div>
+          <div class="meta">${ev.timestamp || ""}</div>
+        </div>
+      `).join("");
+    }
+
+    function applySnapshot(snap) {
+      const headPill = document.getElementById("head-pill");
+      if (snap.contrastive_head_loaded) {
+        headPill.textContent = "Normality Head: loaded";
+        headPill.classList.add("ok");
+      } else {
+        headPill.textContent = "Normality Head: none (rules + YOLO active)";
+      }
+      state.cameras = {};
+      for (const c of snap.cameras || []) state.cameras[c.id] = c;
+      state.incidents = {};
+      for (const inc of snap.incidents || []) state.incidents[inc.id] = inc;
+      state.events = snap.events || [];
+      renderCameras();
+      renderIncidents();
+      renderEvents();
+    }
+
+    async function refreshStats() {
+      try {
+        const res = await fetch("/api/state");
+        if (!res.ok) return;
+        const snap = await res.json();
+        state.cameras = {};
+        for (const c of snap.cameras || []) state.cameras[c.id] = c;
+        renderCameras();
+      } catch (_) {}
+    }
+
+    async function stopCamera(camId) {
+      await fetch(`/api/cameras/${encodeURIComponent(camId)}`, { method: "DELETE" });
+      delete state.cameras[camId];
+      renderCameras();
+    }
+
+    document.getElementById("live-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msg = document.getElementById("live-msg");
+      msg.textContent = "Starting camera...";
+      const res = await fetch("/api/cameras/live", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          camera_id: document.getElementById("live-id").value,
+          source: document.getElementById("live-source").value,
+          location: document.getElementById("live-loc").value,
+        }),
+      });
+      const data = await res.json();
+      msg.textContent = res.ok ? `Started ${data.camera.id}` : (data.detail || "Failed to start");
+      await refreshStats();
+    });
+
+    document.getElementById("upload-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msg = document.getElementById("upload-msg");
+      const fileInput = document.getElementById("upload-file");
+      if (!fileInput.files.length) return;
+      msg.textContent = "Uploading and starting analysis...";
+      const form = new FormData();
+      form.append("file", fileInput.files[0]);
+      form.append("camera_id", document.getElementById("upload-id").value);
+      const res = await fetch("/api/cameras/upload", { method: "POST", body: form });
+      const data = await res.json();
+      msg.textContent = res.ok ? `Analyzing ${data.camera.id}` : (data.detail || "Upload failed");
+      await refreshStats();
+    });
+
+    function connectWS() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      const pill = document.getElementById("ws-pill");
+      ws.onopen = () => { pill.textContent = "WS: connected"; pill.classList.add("ok"); };
+      ws.onclose = () => {
+        pill.textContent = "WS: reconnecting...";
+        pill.classList.remove("ok");
+        setTimeout(connectWS, 2000);
+      };
+      ws.onmessage = (evt) => {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === "snapshot") applySnapshot(msg);
+        else if (msg.type === "camera_added") { state.cameras[msg.camera.id] = msg.camera; renderCameras(); }
+        else if (msg.type === "camera_removed") { delete state.cameras[msg.camera_id]; renderCameras(); }
+        else if (msg.type === "event") { state.events.unshift(msg.event); renderEvents(); }
+        else if (msg.type === "incident") { state.incidents[msg.incident.id] = msg.incident; renderIncidents(); }
+      };
+    }
+
+    connectWS();
+    setInterval(refreshStats, 2000);
+  </script>
+</body>
+</html>

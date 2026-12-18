@@ -1,0 +1,300 @@
+"""WebRuntimeManager — bridges HomeGuard agents with the FastAPI web dashboard."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+
+from homeguard.agents.coordinator import CoordinatorAgent
+from homeguard.agents.perception_camera import PerceptionCameraAgent
+from homeguard.core.bus import AsyncMessageBus
+from homeguard.core.clock import RealClock
+from homeguard.core.config import CameraConfig, CoordinatorConfig
+from homeguard.core.schemas import Envelope, EventType
+from homeguard.normality import (
+    NormalityScorer,
+    TimeConditionedMemoryBank,
+    TorchvisionEncoder,
+    head_from_checkpoint,
+)
+from homeguard.perception import IoUTracker, PerceptionPipeline, PersonDetector
+from homeguard.rules import BehaviorRuleEngine
+from homeguard.video.source import Frame
+
+logger = logging.getLogger("homeguard.web")
+
+
+def _draw_overlay(
+    image: np.ndarray,
+    camera_id: str,
+    tracks: list[Any],
+    normality_score: float | None,
+    is_anomaly: bool,
+) -> np.ndarray:
+    """Draw bounding boxes, track IDs, and normality status onto a BGR frame copy."""
+    canvas = image.copy()
+    h, w = canvas.shape[:2]
+
+    for trk in tracks:
+        x1 = int(trk.bbox[0] * w)
+        y1 = int(trk.bbox[1] * h)
+        x2 = int(trk.bbox[2] * w)
+        y2 = int(trk.bbox[3] * h)
+        color = (0, 60, 255) if is_anomaly else (40, 220, 120)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
+        label = f"ID:{trk.track_id} {trk.confidence:.2f}"
+        cv2.putText(
+            canvas,
+            label,
+            (x1, max(18, y1 - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+
+    banner = f"{camera_id} | people:{len(tracks)}"
+    if normality_score is not None:
+        banner += f" | norm:{normality_score:.2f}"
+    if is_anomaly:
+        banner += " [ANOMALY]"
+    bg_color = (20, 20, 180) if is_anomaly else (25, 30, 40)
+    cv2.rectangle(canvas, (8, 8), (min(w - 8, 430), 36), bg_color, -1)
+    cv2.putText(
+        canvas,
+        banner,
+        (14, 28),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (245, 245, 245),
+        1,
+        cv2.LINE_AA,
+    )
+    return canvas
+
+
+class WebCameraAgent(PerceptionCameraAgent):
+    """PerceptionCameraAgent that keeps an annotated JPEG frame for MJPEG streaming."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.latest_jpeg: bytes | None = None
+        self.frames_processed: int = 0
+        self.last_normality_score: float | None = None
+        self.last_is_anomaly: bool = False
+        self.last_people_count: int = 0
+
+    async def _on_frame(self, frame: Frame) -> None:
+        await super()._on_frame(frame)
+        self.frames_processed += 1
+        self.last_people_count = len(self.last_tracks)
+        if self.last_normality_result is not None:
+            self.last_normality_score = self.last_normality_result.calibrated_score
+            self.last_is_anomaly = self.last_normality_result.is_anomaly
+
+        annotated = await asyncio.to_thread(
+            _draw_overlay,
+            frame.image,
+            self._config.id,
+            self.last_tracks,
+            self.last_normality_score,
+            self.last_is_anomaly,
+        )
+        ok, buf = await asyncio.to_thread(
+            cv2.imencode, ".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+        )
+        if ok:
+            self.latest_jpeg = buf.tobytes()
+
+
+@dataclass
+class CameraSession:
+    """Tracks a live or uploaded camera agent running inside WebRuntimeManager."""
+
+    config: CameraConfig
+    agent: WebCameraAgent
+    task: asyncio.Task[None] | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class WebRuntimeManager:
+    """Manages active CameraAgents, CoordinatorAgent, and WebSocket subscribers."""
+
+    def __init__(
+        self,
+        normality_ckpt: Path | None = Path("models/encoder/contrastive_head.pt"),
+        target_fps: int = 5,
+        upload_dir: Path = Path("data/uploads"),
+        coordinator_config: CoordinatorConfig | None = None,
+    ) -> None:
+        self.bus = AsyncMessageBus()
+        self.clock = RealClock()
+        self.target_fps = target_fps
+        self.upload_dir = upload_dir
+        self.upload_dir.mkdir(parents=True, exist_ok=True)
+        self.normality_ckpt = normality_ckpt if normality_ckpt and normality_ckpt.exists() else None
+
+        self._coordinator_cfg = coordinator_config or CoordinatorConfig()
+        self.coordinator = CoordinatorAgent(
+            config=self._coordinator_cfg,
+            camera_configs=[],
+            bus=self.bus,
+            clock=self.clock,
+        )
+        self._coord_task: asyncio.Task[None] | None = None
+        self.sessions: dict[str, CameraSession] = {}
+        self.events: deque[dict[str, Any]] = deque(maxlen=200)
+        self.incidents: dict[str, dict[str, Any]] = {}
+        self._ws_queues: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._encoder: TorchvisionEncoder | None = None
+        self._head_ckpt: dict[str, Any] | None = None
+        self._started = False
+
+    async def startup(self, initial_cameras: list[CameraConfig] | None = None) -> None:
+        """Start bus subscriptions, CoordinatorAgent, and any initial cameras."""
+        if self._started:
+            return
+        await self.bus.subscribe("events/*", self._on_event)
+        await self.bus.subscribe("incidents", self._on_incident)
+        self._coord_task = asyncio.create_task(self.coordinator.start())
+        self._started = True
+
+        if self.normality_ckpt is not None:
+            self._head_ckpt = await asyncio.to_thread(
+                torch.load, self.normality_ckpt, map_location="cpu", weights_only=False
+            )
+            self._encoder = await asyncio.to_thread(TorchvisionEncoder, True)
+            logger.info("Loaded contrastive head checkpoint from %s", self.normality_ckpt)
+
+        for cam in initial_cameras or []:
+            await self.start_camera(cam)
+
+    async def shutdown(self) -> None:
+        """Stop all running cameras and the coordinator cleanly."""
+        for cam_id in list(self.sessions):
+            await self.stop_camera(cam_id)
+        if self._coord_task is not None:
+            await self.coordinator.stop()
+            self._coord_task.cancel()
+            await asyncio.gather(self._coord_task, return_exceptions=True)
+            self._coord_task = None
+        self._started = False
+
+    def _build_scorer(self, cam: CameraConfig) -> NormalityScorer | None:
+        if self._encoder is None or self._head_ckpt is None:
+            return None
+        head = head_from_checkpoint(self._head_ckpt)
+        scorer = NormalityScorer(
+            encoder=self._encoder,
+            head=head,
+            memory_bank=TimeConditionedMemoryBank(),
+            night_hours=cam.night_hours,
+        )
+        if cam.normality_checkpoint and Path(cam.normality_checkpoint).exists():
+            scorer.load_checkpoint(cam.normality_checkpoint)
+        elif "bank_state" in self._head_ckpt:
+            assert self.normality_ckpt is not None
+            scorer.load_checkpoint(self.normality_ckpt)
+        return scorer
+
+    async def start_camera(self, config: CameraConfig) -> CameraSession:
+        """Start (or replace) a CameraAgent for a webcam, RTSP URL, or video file."""
+        if config.id in self.sessions:
+            await self.stop_camera(config.id)
+
+        pipeline = PerceptionPipeline(detector=PersonDetector(), tracker=IoUTracker())
+        rule_engine = BehaviorRuleEngine(config)
+        scorer = self._build_scorer(config)
+
+        agent = WebCameraAgent(
+            config=config,
+            bus=self.bus,
+            clock=self.clock,
+            pipeline=pipeline,
+            target_fps=self.target_fps,
+            rule_engine=rule_engine,
+            normality_scorer=scorer,
+        )
+        await self.coordinator.register_camera(config)
+        task = asyncio.create_task(agent.start())
+        session = CameraSession(config=config, agent=agent, task=task)
+        self.sessions[config.id] = session
+        await self._broadcast({"type": "camera_added", "camera": self._serialize_session(session)})
+        return session
+
+    async def stop_camera(self, camera_id: str) -> bool:
+        """Stop and remove an active CameraSession."""
+        session = self.sessions.pop(camera_id, None)
+        if session is None:
+            return False
+        await session.agent.stop()
+        await self.coordinator.unregister_camera(camera_id)
+        if session.task is not None:
+            session.task.cancel()
+            await asyncio.gather(session.task, return_exceptions=True)
+        await self._broadcast({"type": "camera_removed", "camera_id": camera_id})
+        return True
+
+    def register_ws(self) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
+        self._ws_queues.add(q)
+        return q
+
+    def unregister_ws(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self._ws_queues.discard(q)
+
+    async def _broadcast(self, msg: dict[str, Any]) -> None:
+        for q in list(self._ws_queues):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            await q.put(msg)
+
+    async def _on_event(self, env: Envelope) -> None:
+        payload = dict(env.payload)
+        self.events.appendleft(payload)
+        # Skip noisy per-frame person_detected on WebSocket unless needed; keep anomalies/lifecycle
+        if payload.get("event_type") != EventType.PERSON_DETECTED.value:
+            await self._broadcast({"type": "event", "event": payload})
+
+    async def _on_incident(self, env: Envelope) -> None:
+        inc = dict(env.payload)
+        inc_id = str(inc.get("id", ""))
+        if inc_id:
+            self.incidents[inc_id] = inc
+        await self._broadcast({"type": "incident", "incident": inc})
+
+    def _serialize_session(self, session: CameraSession) -> dict[str, Any]:
+        return {
+            "id": session.config.id,
+            "location": session.config.location,
+            "source": session.config.source,
+            "frames_processed": session.agent.frames_processed,
+            "people_count": session.agent.last_people_count,
+            "normality_score": session.agent.last_normality_score,
+            "is_anomaly": session.agent.last_is_anomaly,
+            "running": session.agent.is_running,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return full dashboard state for GET /api/state."""
+        return {
+            "contrastive_head_loaded": self.normality_ckpt is not None,
+            "contrastive_head_path": str(self.normality_ckpt) if self.normality_ckpt else None,
+            "cameras": [self._serialize_session(s) for s in self.sessions.values()],
+            "incidents": list(reversed(list(self.incidents.values()))),
+            "events": [
+                e for e in self.events if e.get("event_type") != EventType.PERSON_DETECTED.value
+            ][:50],
+        }
