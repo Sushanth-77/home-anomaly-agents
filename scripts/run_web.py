@@ -52,7 +52,7 @@ def main() -> None:
     initial_cameras = load_cameras_config(args.cameras).cameras if args.cameras else []
     manager = WebRuntimeManager(
         normality_ckpt=args.normality_ckpt,
-        target_fps=sys_cfg.target_fps if sys_cfg else 5,
+        target_fps=max(15, sys_cfg.target_fps) if sys_cfg else 15,
         coordinator_config=sys_cfg.coordinator if sys_cfg else None,
     )
     app = create_app(manager=manager, initial_cameras=initial_cameras)

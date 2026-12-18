@@ -109,14 +109,17 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found.")
 
         async def _mjpeg() -> AsyncIterator[bytes]:
+            last_seq = -1
             while camera_id in runtime.sessions:
                 session = runtime.sessions.get(camera_id)
                 if session is None:
                     break
                 frame_bytes = session.agent.latest_jpeg
-                if frame_bytes is not None:
+                seq = session.agent.frame_seq
+                if frame_bytes is not None and seq != last_seq:
+                    last_seq = seq
                     yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n")
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(0.03)
 
         return StreamingResponse(
             _mjpeg(),

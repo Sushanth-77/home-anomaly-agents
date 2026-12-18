@@ -89,9 +89,12 @@ def _draw_overlay(
 class WebCameraAgent(PerceptionCameraAgent):
     """PerceptionCameraAgent that keeps an annotated JPEG frame for MJPEG streaming."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, detect_stride: int = 3, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self._detect_stride = max(1, detect_stride)
+        self._raw_frame_count: int = 0
         self.latest_jpeg: bytes | None = None
+        self.frame_seq: int = 0
         self.frames_processed: int = 0
         self.last_normality_score: float | None = None
         self.last_is_anomaly: bool = False
@@ -99,14 +102,17 @@ class WebCameraAgent(PerceptionCameraAgent):
         self.last_alert: str | None = None
 
     async def _on_frame(self, frame: Frame) -> None:
-        await super()._on_frame(frame)
-        self.frames_processed += 1
-        self.last_people_count = len(self.last_tracks)
-        if not self.last_tracks:
-            self.last_alert = None
-        if self.last_normality_result is not None:
-            self.last_normality_score = self.last_normality_result.calibrated_score
-            self.last_is_anomaly = self.last_normality_result.is_anomaly
+        run_detection = (self._raw_frame_count % self._detect_stride) == 0
+        self._raw_frame_count += 1
+        if run_detection:
+            await super()._on_frame(frame)
+            self.frames_processed += 1
+            self.last_people_count = len(self.last_tracks)
+            if not self.last_tracks:
+                self.last_alert = None
+            if self.last_normality_result is not None:
+                self.last_normality_score = self.last_normality_result.calibrated_score
+                self.last_is_anomaly = self.last_normality_result.is_anomaly
 
         annotated = await asyncio.to_thread(
             _draw_overlay,
@@ -118,10 +124,11 @@ class WebCameraAgent(PerceptionCameraAgent):
             self.last_alert,
         )
         ok, buf = await asyncio.to_thread(
-            cv2.imencode, ".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+            cv2.imencode, ".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
         )
         if ok:
             self.latest_jpeg = buf.tobytes()
+            self.frame_seq += 1
 
 
 @dataclass
@@ -140,13 +147,15 @@ class WebRuntimeManager:
     def __init__(
         self,
         normality_ckpt: Path | None = Path("models/encoder/contrastive_head.pt"),
-        target_fps: int = 5,
+        target_fps: int = 15,
+        detect_stride: int = 3,
         upload_dir: Path = Path("data/uploads"),
         coordinator_config: CoordinatorConfig | None = None,
     ) -> None:
         self.bus = AsyncMessageBus()
         self.clock = RealClock()
         self.target_fps = target_fps
+        self.detect_stride = detect_stride
         self.upload_dir = upload_dir
         self.upload_dir.mkdir(parents=True, exist_ok=True)
         self.normality_ckpt = normality_ckpt if normality_ckpt and normality_ckpt.exists() else None
@@ -244,6 +253,7 @@ class WebRuntimeManager:
             clock=self.clock,
             pipeline=pipeline,
             target_fps=self.target_fps,
+            detect_stride=self.detect_stride,
             rule_engine=rule_engine,
             normality_scorer=scorer,
         )
