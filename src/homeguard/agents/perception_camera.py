@@ -53,10 +53,17 @@ class PerceptionCameraAgent(CameraAgent):
         clock: Clock,
         pipeline: PerceptionPipeline,
         target_fps: int = 5,
+        loop_source: bool = True,
         rule_engine: BehaviorRuleEngine | None = None,
         normality_scorer: NormalityScorer | None = None,
     ) -> None:
-        super().__init__(config=config, bus=bus, clock=clock, target_fps=target_fps)
+        super().__init__(
+            config=config,
+            bus=bus,
+            clock=clock,
+            target_fps=target_fps,
+            loop_source=loop_source,
+        )
         self._pipeline = pipeline
         self._rule_engine = rule_engine
         self._normality_scorer = normality_scorer
