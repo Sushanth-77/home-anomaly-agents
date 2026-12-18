@@ -340,3 +340,18 @@ pytest -q         → 236 passed in 5.03s
 ```
 
 ---
+
+## 2026-12-18 — 2×2 Tiled Memory Bank in NormalityScorer
+
+### Completed
+- `src/homeguard/normality/memory_bank.py`: added `tile_weight: float = 0.5` and a 2×2 quadrant `TimeConditionedMemoryBank` inside `NormalityScorer`, combining global distance and max quadrant distance (backward-compatible with legacy checkpoints lacking `tile_bank_state`)
+- `tests/test_normality.py`: added `test_tiled_scorer_catches_localized_quadrant_anomaly`
+
+### Verification
+```
+ruff check .      → All checks passed
+mypy src/ tests/  → Success: no issues found in 45 source files
+pytest -q         → 237 passed in 5.31s
+```
+
+---

@@ -183,6 +183,47 @@ class TestScoreCalibratorAndScorer:
         assert restored_legacy.residual_alpha == 0.0
         assert torch.allclose(legacy_head(x), restored_legacy(x))
 
+    def test_tiled_scorer_catches_localized_quadrant_anomaly(self, tmp_path: Path) -> None:
+        torch.manual_seed(42)
+        encoder = _MeanChannelEncoder()
+        head = ContrastiveHead(in_dim=8, hidden_dim=16, out_dim=8)
+        normal_day = np.full((32, 32, 3), 20, dtype=np.uint8)
+        frames = [(normal_day, DAY) for _ in range(8)]
+
+        global_only = NormalityScorer(
+            encoder=encoder,
+            head=head,
+            memory_bank=TimeConditionedMemoryBank(),
+            tile_weight=0.0,
+        )
+        global_only.fit_normal_frames(frames, calibrate_split=0.25)
+
+        tiled = NormalityScorer(
+            encoder=encoder,
+            head=head,
+            memory_bank=TimeConditionedMemoryBank(),
+            tile_weight=0.5,
+        )
+        tiled.fit_normal_frames(frames, calibrate_split=0.25)
+
+        # Put a bright anomaly in only the top-left quadrant
+        local_anom = normal_day.copy()
+        local_anom[:16, :16] = (255, 0, 255)
+        res_global = global_only.score_frame(local_anom, DAY)
+        res_tiled = tiled.score_frame(local_anom, DAY)
+        assert res_tiled.raw_distance >= res_global.raw_distance
+
+        ckpt = tiled.save(tmp_path / "tiled_cam.pt")
+        restored = NormalityScorer(
+            encoder=encoder,
+            head=ContrastiveHead(in_dim=8, hidden_dim=16, out_dim=8),
+            memory_bank=TimeConditionedMemoryBank(),
+        )
+        restored.load_checkpoint(ckpt)
+        assert restored.score_frame(local_anom, DAY).raw_distance == pytest.approx(
+            res_tiled.raw_distance
+        )
+
 
 class TestPerceptionAgentWithNormality:
     async def test_publishes_normality_anomaly_when_flagged(self) -> None:

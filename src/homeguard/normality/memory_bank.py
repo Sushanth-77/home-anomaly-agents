@@ -150,10 +150,18 @@ class NormalityScorer:
         night_hours: NightHours | None = None,
         anomaly_threshold: float = 0.95,
         local_utc_offset_minutes: int = 0,
+        tile_weight: float = 0.5,
     ) -> None:
+        if not 0.0 <= tile_weight <= 1.0:
+            raise ValueError(f"tile_weight must be in [0, 1], got {tile_weight}")
         self._encoder = encoder
         self._head = head.eval()
         self._bank = memory_bank
+        self._tile_bank = TimeConditionedMemoryBank(
+            max_per_bucket=memory_bank._max_per_bucket * 4,
+            use_time_conditioning=memory_bank._use_time_conditioning,
+        )
+        self._tile_weight = tile_weight
         self._calibrator = calibrator or ScoreCalibrator()
         self._night_hours = night_hours or NightHours(start="22:00", end="06:00")
         self._threshold = anomaly_threshold
@@ -170,6 +178,35 @@ class NormalityScorer:
             emb: torch.Tensor = self._head(feat.unsqueeze(0)).squeeze(0)
         return emb
 
+    def _embed_tiles(self, frame_bgr: np.ndarray) -> torch.Tensor:
+        """Compute L2-normalised contrastive embeddings (4, D) for 2x2 quadrants."""
+        h, w = frame_bgr.shape[:2]
+        mh, mw = h // 2, w // 2
+        if mh == 0 or mw == 0:
+            return self.embed_frame(frame_bgr).unsqueeze(0)
+        quadrants = (
+            frame_bgr[:mh, :mw],
+            frame_bgr[:mh, mw:],
+            frame_bgr[mh:, :mw],
+            frame_bgr[mh:, mw:],
+        )
+        feats = torch.stack([self._encoder.encode(q) for q in quadrants], dim=0)
+        with torch.no_grad():
+            embs: torch.Tensor = self._head(feats)
+        return embs
+
+    def _combined_distance(self, frame_bgr: np.ndarray, is_night: bool) -> float:
+        emb = self.embed_frame(frame_bgr)
+        global_dist = self._bank.distance(emb, is_night=is_night)
+        if self._tile_weight <= 0.0:
+            return global_dist
+        tile_embs = self._embed_tiles(frame_bgr)
+        max_tile_dist = max(
+            self._tile_bank.distance(tile_embs[i], is_night=is_night)
+            for i in range(tile_embs.shape[0])
+        )
+        return (1.0 - self._tile_weight) * global_dist + self._tile_weight * max_tile_dist
+
     def fit_normal_frames(
         self,
         frames_with_times: list[tuple[np.ndarray, datetime]],
@@ -184,20 +221,20 @@ class NormalityScorer:
         cal_items = frames_with_times[split_idx:] or bank_items
 
         for frame, ts in bank_items:
-            emb = self.embed_frame(frame)
-            self._bank.add(emb, is_night=self._is_night(ts))
+            is_night = self._is_night(ts)
+            self._bank.add(self.embed_frame(frame), is_night=is_night)
+            if self._tile_weight > 0.0:
+                self._tile_bank.add(self._embed_tiles(frame), is_night=is_night)
 
         raw_distances = [
-            self._bank.distance(self.embed_frame(frame), is_night=self._is_night(ts))
-            for frame, ts in cal_items
+            self._combined_distance(frame, is_night=self._is_night(ts)) for frame, ts in cal_items
         ]
         self._calibrator.fit(raw_distances)
 
     def score_frame(self, frame_bgr: np.ndarray, now: datetime) -> NormalityResult:
         """Score a single BGR frame against the time-conditioned memory bank."""
         is_night = self._is_night(now)
-        emb = self.embed_frame(frame_bgr)
-        raw_dist = self._bank.distance(emb, is_night=is_night)
+        raw_dist = self._combined_distance(frame_bgr, is_night=is_night)
         calibrated = self._calibrator.calibrate(raw_dist)
         return NormalityResult(
             calibrated_score=round(calibrated, 4),
@@ -214,6 +251,8 @@ class NormalityScorer:
             {
                 "head_state": self._head.state_dict(),
                 "bank_state": self._bank.state_dict(),
+                "tile_bank_state": self._tile_bank.state_dict(),
+                "tile_weight": self._tile_weight,
                 "calibrator": self._calibrator.state_dict(),
                 "threshold": self._threshold,
             },
@@ -227,5 +266,10 @@ class NormalityScorer:
         self._head.load_state_dict(ckpt["head_state"])
         self._head.eval()
         self._bank = TimeConditionedMemoryBank.from_state_dict(ckpt["bank_state"])
+        if "tile_bank_state" in ckpt:
+            self._tile_bank = TimeConditionedMemoryBank.from_state_dict(ckpt["tile_bank_state"])
+            self._tile_weight = float(ckpt.get("tile_weight", self._tile_weight))
+        else:
+            self._tile_weight = 0.0
         self._calibrator = ScoreCalibrator(ckpt["calibrator"])
         self._threshold = float(ckpt["threshold"])
