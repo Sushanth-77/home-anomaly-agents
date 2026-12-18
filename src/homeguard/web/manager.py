@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ import torch
 from homeguard.agents.coordinator import CoordinatorAgent
 from homeguard.agents.perception_camera import PerceptionCameraAgent
 from homeguard.core.bus import AsyncMessageBus
-from homeguard.core.clock import RealClock
+from homeguard.core.clock import RealClock, SimulatedClock
 from homeguard.core.config import CameraConfig, CoordinatorConfig, Zone
 from homeguard.core.schemas import Envelope, EventType
 from homeguard.normality import (
@@ -27,7 +28,7 @@ from homeguard.normality import (
 )
 from homeguard.perception import IoUTracker, PerceptionPipeline, PersonDetector
 from homeguard.rules import BehaviorRuleEngine, RuleConfig
-from homeguard.video.source import Frame
+from homeguard.video.source import Frame, make_video_source
 
 logger = logging.getLogger("homeguard.web")
 
@@ -122,6 +123,47 @@ class WebCameraAgent(PerceptionCameraAgent):
         self.last_is_anomaly: bool = False
         self.last_people_count: int = 0
         self.last_alert: str | None = None
+
+    async def _run(self) -> None:
+        if not self._record_frames:
+            await super()._run()
+            return
+
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self._pipeline.warmup)
+        start_ts = self._clock.now()
+        review_clock = SimulatedClock(start=start_ts)
+        orig_clock = self._clock
+        self._clock = review_clock
+        await self._publish_camera_online()
+
+        src = make_video_source(
+            source=self._config.source,
+            camera_id=self._config.id,
+            clock=review_clock,
+            loop=False,
+        )
+        try:
+            with src.open() as opened:
+                src_fps = opened.fps if opened.fps > 1.0 else float(self._target_fps)
+                sample_stride = max(1, round(src_fps / self._target_fps))
+                it = iter(opened)
+                while self._running:
+                    frame = await asyncio.to_thread(next, it, None)
+                    if frame is None:
+                        break
+                    if frame.frame_index % sample_stride != 0:
+                        continue
+                    review_clock.set_time(start_ts + timedelta(seconds=frame.frame_index / src_fps))
+                    await self._on_frame(frame)
+                    await asyncio.sleep(0)
+        finally:
+            self._running = False
+            self._clock = orig_clock
+            self._pipeline.reset()
+            if self._rule_engine is not None:
+                self._rule_engine.reset()
+            await self._publish_camera_offline()
 
     async def _on_frame(self, frame: Frame) -> None:
         run_detection = (self._raw_frame_count % self._detect_stride) == 0
