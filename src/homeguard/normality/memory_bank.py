@@ -12,11 +12,12 @@ Design rationale:
 
 from __future__ import annotations
 
+import math
 from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -122,9 +123,24 @@ class ScoreCalibrator:
     def __init__(self, sorted_normal_distances: list[float] | None = None) -> None:
         self._sorted: list[float] = sorted(sorted_normal_distances or [])
 
+    @property
+    def is_valid(self) -> bool:
+        """True when the calibrator holds at least one finite calibration distance."""
+        return bool(self._sorted) and all(math.isfinite(d) for d in self._sorted)
+
+    @property
+    def count(self) -> int:
+        """Number of stored calibration distances."""
+        return len(self._sorted)
+
     def fit(self, normal_distances: list[float]) -> None:
-        """Store sorted normal distances from calibration footage."""
-        self._sorted = sorted(normal_distances)
+        """Store sorted finite normal distances from calibration footage."""
+        if not normal_distances:
+            raise ValueError("normal_distances must not be empty")
+        values = [float(d) for d in normal_distances]
+        if not all(math.isfinite(d) for d in values):
+            raise ValueError("normal_distances must contain only finite values")
+        self._sorted = sorted(values)
 
     def calibrate(self, raw_distance: float) -> float:
         """Return empirical CDF percentile in [0.0, 1.0]."""
@@ -166,6 +182,94 @@ class NormalityScorer:
         self._night_hours = night_hours or NightHours(start="22:00", end="06:00")
         self._threshold = anomaly_threshold
         self._utc_offset = timedelta(minutes=local_utc_offset_minutes)
+        self._metadata: dict[str, Any] = {}
+
+    @property
+    def tile_weight(self) -> float:
+        return self._tile_weight
+
+    @property
+    def threshold(self) -> float:
+        return self._threshold
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return dict(self._metadata)
+
+    @property
+    def is_memory_bank_valid(self) -> bool:
+        """True when the global memory bank contains at least one prototype."""
+        return self._bank.size() > 0
+
+    @property
+    def is_tile_bank_valid(self) -> bool:
+        """True when tile scoring is disabled or the tile memory bank is nonempty."""
+        return self._tile_weight <= 0.0 or self._tile_bank.size() > 0
+
+    @property
+    def is_calibrator_valid(self) -> bool:
+        """True when the score calibrator holds nonempty finite distances."""
+        return self._calibrator.is_valid
+
+    @property
+    def is_head_metadata_valid(self) -> bool:
+        """True unless metadata records a random or invalid ``head_initialized`` value.
+
+        Legacy checkpoints without ``metadata`` or ``head_initialized`` remain allowed.
+        """
+        if "head_initialized" not in self._metadata:
+            return True
+        return bool(self._metadata["head_initialized"] == "checkpoint")
+
+    @property
+    def is_calibrated(self) -> bool:
+        """True only when head metadata, memory bank(s), and score calibrator are all valid."""
+        return (
+            self.is_head_metadata_valid
+            and self.is_memory_bank_valid
+            and self.is_tile_bank_valid
+            and self.is_calibrator_valid
+        )
+
+    @property
+    def calibration_status(self) -> dict[str, Any]:
+        """Structured runtime status describing whether normality scoring is operational."""
+        reasons: list[str] = []
+        if not self.is_head_metadata_valid:
+            head_init = self._metadata.get("head_initialized")
+            if head_init == "random":
+                reasons.append(
+                    "checkpoint was calibrated with a randomly initialised head "
+                    "(head_initialized='random')"
+                )
+            else:
+                reasons.append(
+                    f"checkpoint has invalid head_initialized metadata: {head_init!r} "
+                    "(expected 'checkpoint')"
+                )
+        if not self.is_memory_bank_valid:
+            reasons.append("global memory bank is empty")
+        if not self.is_tile_bank_valid:
+            reasons.append("tile memory bank is empty while tile_weight > 0")
+        if not self.is_calibrator_valid:
+            reasons.append("calibrator distances are missing or non-finite")
+        return {
+            "calibrated": not reasons,
+            "head_metadata_valid": self.is_head_metadata_valid,
+            "head_initialized": self._metadata.get("head_initialized"),
+            "memory_bank_valid": self.is_memory_bank_valid,
+            "tile_bank_valid": self.is_tile_bank_valid,
+            "calibrator_valid": self.is_calibrator_valid,
+            "global_bank_size": self._bank.size(),
+            "tile_bank_size": self._tile_bank.size(),
+            "calibrator_count": self._calibrator.count,
+            "tile_weight": self._tile_weight,
+            "threshold": self._threshold,
+            "use_time_conditioning": self._bank._use_time_conditioning,
+            "domain": self._metadata.get("domain"),
+            "dataset": self._metadata.get("dataset"),
+            "reason": "; ".join(reasons) if reasons else None,
+        }
 
     def _is_night(self, now: datetime) -> bool:
         local_time = (now + self._utc_offset).time()
@@ -207,29 +311,54 @@ class NormalityScorer:
         )
         return (1.0 - self._tile_weight) * global_dist + self._tile_weight * max_tile_dist
 
-    def fit_normal_frames(
+    def fit_memory_and_calibrator(
         self,
-        frames_with_times: list[tuple[np.ndarray, datetime]],
-        calibrate_split: float = 0.2,
-    ) -> None:
-        """Populate memory bank and fit score calibrator from normal footage."""
-        if not frames_with_times:
-            raise ValueError("frames_with_times must not be empty")
+        bank_frames: list[tuple[np.ndarray, datetime]],
+        cal_frames: list[tuple[np.ndarray, datetime]],
+    ) -> tuple[list[float], list[float]]:
+        """Populate memory bank(s) from ``bank_frames`` and calibrate on ``cal_frames``.
 
-        split_idx = max(1, int(len(frames_with_times) * (1.0 - calibrate_split)))
-        bank_items = frames_with_times[:split_idx]
-        cal_items = frames_with_times[split_idx:] or bank_items
+        Callers performing video-level splits should use this method so frames
+        from the same video are never mixed between the two subsets.
 
-        for frame, ts in bank_items:
+        Returns:
+            ``(raw_distances, calibrated_scores)`` computed on ``cal_frames``.
+        """
+        if not bank_frames:
+            raise ValueError("bank_frames must not be empty")
+        if not cal_frames:
+            raise ValueError("cal_frames must not be empty")
+
+        for frame, ts in bank_frames:
             is_night = self._is_night(ts)
             self._bank.add(self.embed_frame(frame), is_night=is_night)
             if self._tile_weight > 0.0:
                 self._tile_bank.add(self._embed_tiles(frame), is_night=is_night)
 
         raw_distances = [
-            self._combined_distance(frame, is_night=self._is_night(ts)) for frame, ts in cal_items
+            self._combined_distance(frame, is_night=self._is_night(ts)) for frame, ts in cal_frames
         ]
         self._calibrator.fit(raw_distances)
+        calibrated_scores = [self._calibrator.calibrate(d) for d in raw_distances]
+        return raw_distances, calibrated_scores
+
+    def fit_normal_frames(
+        self,
+        frames_with_times: list[tuple[np.ndarray, datetime]],
+        calibrate_split: float = 0.2,
+    ) -> None:
+        """Populate memory bank and fit score calibrator from normal footage.
+
+        Deprecated for multi-video calibration: splits by frame index. Prefer
+        ``split_videos()`` + ``fit_memory_and_calibrator()`` to avoid leakage.
+        """
+        if not frames_with_times:
+            raise ValueError("frames_with_times must not be empty")
+
+        split_idx = max(1, int(len(frames_with_times) * (1.0 - calibrate_split)))
+        bank_items = frames_with_times[:split_idx]
+        cal_items = frames_with_times[split_idx:] or bank_items
+        self.fit_memory_and_calibrator(bank_items, cal_items)
 
     def score_frame(self, frame_bgr: np.ndarray, now: datetime) -> NormalityResult:
         """Score a single BGR frame against the time-conditioned memory bank."""
@@ -243,26 +372,83 @@ class NormalityScorer:
             bucket=self._bank.bucket_name(is_night),
         )
 
-    def save(self, path: str | Path) -> Path:
-        """Save head weights, memory bank, and calibrator to a checkpoint file."""
+    def validate_for_save(self) -> None:
+        """Raise ValueError if memory bank(s) or calibrator are invalid."""
+        if not self.is_memory_bank_valid:
+            raise ValueError("Cannot save checkpoint: global memory bank is empty")
+        if not self.is_tile_bank_valid:
+            raise ValueError(
+                "Cannot save checkpoint: tile memory bank is empty while tile_weight > 0"
+            )
+        if not self.is_calibrator_valid:
+            raise ValueError(
+                "Cannot save checkpoint: calibrator distances must be nonempty and finite"
+            )
+
+    def save(self, path: str | Path, metadata: dict[str, Any] | None = None) -> Path:
+        """Validate and save head weights, memory bank, calibrator, and optional metadata."""
+        self.validate_for_save()
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "head_state": self._head.state_dict(),
-                "bank_state": self._bank.state_dict(),
-                "tile_bank_state": self._tile_bank.state_dict(),
-                "tile_weight": self._tile_weight,
-                "calibrator": self._calibrator.state_dict(),
-                "threshold": self._threshold,
-            },
-            dest,
-        )
+        merged_meta = dict(self._metadata)
+        if metadata:
+            merged_meta.update(metadata)
+        self._metadata = merged_meta
+        payload: dict[str, Any] = {
+            "head_state": self._head.state_dict(),
+            "bank_state": self._bank.state_dict(),
+            "tile_bank_state": self._tile_bank.state_dict(),
+            "tile_weight": self._tile_weight,
+            "calibrator": self._calibrator.state_dict(),
+            "threshold": self._threshold,
+            "in_dim": self._head.in_dim,
+            "hidden_dim": self._head.hidden_dim,
+            "out_dim": self._head.out_dim,
+            "residual_alpha": self._head.residual_alpha,
+        }
+        if merged_meta:
+            payload["metadata"] = merged_meta
+        torch.save(payload, dest)
         return dest
 
-    def load_checkpoint(self, path: str | Path) -> None:
-        """Load head weights, memory bank, and calibrator from a checkpoint file."""
+    def load_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        allow_random_head: bool = False,
+    ) -> None:
+        """Load head weights, memory bank, and calibrator from a checkpoint file.
+
+        Production loading (``allow_random_head=False``) rejects checkpoints with
+        invalid non-dict ``metadata``, ``head_initialized='random'``, or any
+        non-``'checkpoint'`` ``head_initialized`` value. Legacy checkpoints that
+        omit ``metadata`` or ``head_initialized`` remain supported.
+        """
         ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
+        if not isinstance(ckpt, dict):
+            raise ValueError(f"expected dict checkpoint, got {type(ckpt).__name__}")
+
+        if "metadata" in ckpt and ckpt["metadata"] is not None:
+            raw_meta = ckpt["metadata"]
+            if not isinstance(raw_meta, dict):
+                raise ValueError(
+                    f"invalid checkpoint metadata: expected dict, got {type(raw_meta).__name__}"
+                )
+            parsed_meta = dict(raw_meta)
+            if "head_initialized" in parsed_meta and not allow_random_head:
+                head_init = parsed_meta["head_initialized"]
+                if head_init == "random":
+                    raise ValueError(
+                        "refusing to load checkpoint calibrated with a randomly initialised head "
+                        "(head_initialized='random')"
+                    )
+                if head_init != "checkpoint":
+                    raise ValueError(
+                        f"invalid head_initialized metadata: {head_init!r} (expected 'checkpoint')"
+                    )
+        else:
+            parsed_meta = {}
+
         self._head.load_state_dict(ckpt["head_state"])
         self._head.eval()
         self._bank = TimeConditionedMemoryBank.from_state_dict(ckpt["bank_state"])
@@ -273,3 +459,4 @@ class NormalityScorer:
             self._tile_weight = 0.0
         self._calibrator = ScoreCalibrator(ckpt["calibrator"])
         self._threshold = float(ckpt["threshold"])
+        self._metadata = parsed_meta

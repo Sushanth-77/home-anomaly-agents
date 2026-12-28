@@ -247,19 +247,60 @@ def _build_normality_scorer(
         logger.warning("Normality checkpoint not found for %s: %s", cam.id, ckpt_path)
         return None
 
+    try:
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if not isinstance(ckpt, dict):
+            raise TypeError(f"expected dict checkpoint, got {type(ckpt).__name__}")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Failed to load normality checkpoint %s for %s (%s). "
+            "Normality scoring disabled; rule-based detection remains active.",
+            ckpt_path,
+            cam.id,
+            exc,
+        )
+        return None
+
+    if "bank_state" not in ckpt:
+        logger.warning(
+            "Normality checkpoint %s for %s contains only projection-head weights "
+            "(no memory bank or calibration distribution). Normality scoring disabled; "
+            "rule-based detection remains active.",
+            ckpt_path,
+            cam.id,
+        )
+        return None
+
     encoder = TorchvisionEncoder(pretrained=True)
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    head = head_from_checkpoint(ckpt)
-    bank = TimeConditionedMemoryBank()
-    scorer = NormalityScorer(
-        encoder=encoder,
-        head=head,
-        memory_bank=bank,
-        night_hours=cam.night_hours,
-    )
-    if "bank_state" in ckpt:
+    try:
+        head = head_from_checkpoint(ckpt)
+        bank = TimeConditionedMemoryBank()
+        scorer = NormalityScorer(
+            encoder=encoder,
+            head=head,
+            memory_bank=bank,
+            night_hours=cam.night_hours,
+        )
         scorer.load_checkpoint(ckpt_path)
-    logger.info("Loaded normality checkpoint for %s from %s", cam.id, ckpt_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Malformed normality checkpoint %s for %s (%s). "
+            "Normality scoring disabled; rule-based detection remains active.",
+            ckpt_path,
+            cam.id,
+            exc,
+        )
+        return None
+    if not scorer.is_calibrated:
+        logger.warning(
+            "Normality checkpoint %s for %s is invalid (%s). Normality scoring disabled; "
+            "rule-based detection remains active.",
+            ckpt_path,
+            cam.id,
+            scorer.calibration_status.get("reason"),
+        )
+        return None
+    logger.info("Loaded calibrated normality checkpoint for %s from %s", cam.id, ckpt_path)
     return scorer
 
 

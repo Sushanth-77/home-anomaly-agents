@@ -216,6 +216,9 @@ class CameraSession:
     task: asyncio.Task[None] | None = None
     mode: str = "live"  # "live" (MJPEG) | "review" (frame-by-frame scrubber)
     metadata: dict[str, Any] = field(default_factory=dict)
+    normality_status: dict[str, Any] = field(
+        default_factory=lambda: {"calibrated": False, "status": "not_configured", "reason": None}
+    )
 
 
 class WebRuntimeManager:
@@ -251,6 +254,11 @@ class WebRuntimeManager:
         self._ws_queues: set[asyncio.Queue[dict[str, Any]]] = set()
         self._encoder: TorchvisionEncoder | None = None
         self._head_ckpt: dict[str, Any] | None = None
+        self._default_normality_status: dict[str, Any] = {
+            "calibrated": False,
+            "status": "not_configured",
+            "reason": "no normality checkpoint loaded",
+        }
         self._started = False
 
     async def startup(self, initial_cameras: list[CameraConfig] | None = None) -> None:
@@ -263,11 +271,73 @@ class WebRuntimeManager:
         self._started = True
 
         if self.normality_ckpt is not None:
-            self._head_ckpt = await asyncio.to_thread(
-                torch.load, self.normality_ckpt, map_location="cpu", weights_only=False
+            try:
+                loaded_raw = await asyncio.to_thread(
+                    torch.load, self.normality_ckpt, map_location="cpu", weights_only=False
+                )
+                if not isinstance(loaded_raw, dict):
+                    raise TypeError(f"expected dict checkpoint, got {type(loaded_raw).__name__}")
+                loaded_ckpt: dict[str, Any] = loaded_raw
+                self._encoder = await asyncio.to_thread(TorchvisionEncoder, True)
+                # Validate that the contrastive head itself can be instantiated.
+                if "head_state" in loaded_ckpt:
+                    head_from_checkpoint(loaded_ckpt)
+                    self._head_ckpt = loaded_ckpt
+                else:
+                    raise KeyError("missing 'head_state'")
+            except Exception as exc:  # noqa: BLE001
+                self._head_ckpt = None
+                self._default_normality_status = {
+                    "calibrated": False,
+                    "status": "uncalibrated_invalid",
+                    "checkpoint_path": str(self.normality_ckpt),
+                    "reason": f"failed to load checkpoint: {exc}",
+                }
+                logger.warning(
+                    "Failed to load normality checkpoint %s (%s). Normality anomaly detection is "
+                    "disabled; rule-based detection remains active.",
+                    self.normality_ckpt,
+                    exc,
+                )
+            else:
+                if "bank_state" in loaded_ckpt:
+                    scorer, status = await asyncio.to_thread(
+                        self._load_and_validate_scorer,
+                        self.normality_ckpt,
+                        loaded_ckpt,
+                        None,
+                        "default",
+                    )
+                    self._default_normality_status = status
+                    if scorer is not None:
+                        logger.info("Loaded validated normality checkpoint %s", self.normality_ckpt)
+                else:
+                    self._default_normality_status = {
+                        "calibrated": False,
+                        "status": "uncalibrated_head_only",
+                        "checkpoint_path": str(self.normality_ckpt),
+                        "reason": (
+                            "contrastive_head.pt contains only projection-head weights "
+                            "(no memory bank or calibration distribution)"
+                        ),
+                    }
+                    logger.warning(
+                        "Checkpoint %s contains only contrastive head weights (no memory bank or "
+                        "calibration distribution). Normality anomaly detection is disabled until "
+                        "a calibrated checkpoint is provided; rule-based detection remains active.",
+                        self.normality_ckpt,
+                    )
+        else:
+            self._default_normality_status = {
+                "calibrated": False,
+                "status": "not_configured",
+                "checkpoint_path": None,
+                "reason": "no normality checkpoint found or configured",
+            }
+            logger.warning(
+                "No normality checkpoint configured. Normality anomaly detection is disabled; "
+                "rule-based detection remains active."
             )
-            self._encoder = await asyncio.to_thread(TorchvisionEncoder, True)
-            logger.info("Loaded contrastive head checkpoint from %s", self.normality_ckpt)
 
         for cam in initial_cameras or []:
             await self.start_camera(cam)
@@ -283,22 +353,166 @@ class WebRuntimeManager:
             self._coord_task = None
         self._started = False
 
-    def _build_scorer(self, cam: CameraConfig) -> NormalityScorer | None:
-        if self._encoder is None or self._head_ckpt is None:
-            return None
-        head = head_from_checkpoint(self._head_ckpt)
-        scorer = NormalityScorer(
-            encoder=self._encoder,
-            head=head,
-            memory_bank=TimeConditionedMemoryBank(),
-            night_hours=cam.night_hours,
+    def _load_and_validate_scorer(
+        self,
+        ckpt_path: Path,
+        ckpt: dict[str, Any],
+        night_hours: Any,
+        label: str,
+    ) -> tuple[NormalityScorer | None, dict[str, Any]]:
+        """Instantiate a NormalityScorer from ``ckpt`` and verify bank + calibrator validity."""
+        assert self._encoder is not None
+        try:
+            head = head_from_checkpoint(ckpt)
+            scorer = NormalityScorer(
+                encoder=self._encoder,
+                head=head,
+                memory_bank=TimeConditionedMemoryBank(),
+                night_hours=night_hours,
+            )
+            scorer.load_checkpoint(ckpt_path)
+        except Exception as exc:  # noqa: BLE001
+            reason = f"malformed normality checkpoint {ckpt_path}: {exc}"
+            logger.warning(
+                "Camera %s: %s. Normality scoring disabled; rule-based detection remains active.",
+                label,
+                reason,
+            )
+            return None, {
+                "calibrated": False,
+                "status": "uncalibrated_invalid",
+                "checkpoint_path": str(ckpt_path),
+                "reason": reason,
+            }
+
+        status = scorer.calibration_status
+        status["checkpoint_path"] = str(ckpt_path)
+        if not scorer.is_calibrated:
+            status["status"] = "uncalibrated_invalid"
+            logger.warning(
+                "Camera %s: normality checkpoint %s is not valid (%s). "
+                "Normality scoring disabled; rule-based detection remains active.",
+                label,
+                ckpt_path,
+                status.get("reason"),
+            )
+            return None, status
+
+        status["status"] = "calibrated"
+        return scorer, status
+
+    def _build_scorer(self, cam: CameraConfig) -> tuple[NormalityScorer | None, dict[str, Any]]:
+        """Build a calibrated NormalityScorer for ``cam``, or disable scoring with a warning.
+
+        Returns ``(scorer, status_dict)``. An uncalibrated scorer (empty memory
+        bank, empty tile bank when tile scoring is enabled, or missing/non-finite
+        calibration distances) is never returned as operational.
+        """
+        cam_ckpt_path = Path(cam.normality_checkpoint) if cam.normality_checkpoint else None
+        target_ckpt: Path | None = None
+        if cam_ckpt_path is not None:
+            if cam_ckpt_path.exists():
+                target_ckpt = cam_ckpt_path
+            else:
+                reason = f"configured normality_checkpoint not found: {cam_ckpt_path}"
+                logger.warning(
+                    "Camera %s: %s. Normality scoring disabled; rule-based detection remains "
+                    "active.",
+                    cam.id,
+                    reason,
+                )
+                return None, {
+                    "calibrated": False,
+                    "status": "uncalibrated_missing_checkpoint",
+                    "checkpoint_path": str(cam_ckpt_path),
+                    "reason": reason,
+                }
+        elif self.normality_ckpt is not None and self._head_ckpt is not None:
+            if "bank_state" in self._head_ckpt:
+                target_ckpt = self.normality_ckpt
+            else:
+                reason = (
+                    f"default checkpoint {self.normality_ckpt} contains only projection-head "
+                    "weights (no memory bank or calibration distribution)"
+                )
+                logger.warning(
+                    "Camera %s: %s. Normality scoring disabled; rule-based detection remains "
+                    "active.",
+                    cam.id,
+                    reason,
+                )
+                return None, {
+                    "calibrated": False,
+                    "status": "uncalibrated_head_only",
+                    "checkpoint_path": str(self.normality_ckpt),
+                    "reason": reason,
+                }
+        else:
+            reason = "no normality checkpoint configured"
+            logger.warning(
+                "Camera %s: %s. Normality scoring disabled; rule-based detection remains active.",
+                cam.id,
+                reason,
+            )
+            return None, {
+                "calibrated": False,
+                "status": "not_configured",
+                "checkpoint_path": None,
+                "reason": reason,
+            }
+
+        if self._encoder is None:
+            self._encoder = TorchvisionEncoder(pretrained=True)
+
+        try:
+            raw_ckpt = torch.load(target_ckpt, map_location="cpu", weights_only=False)
+            if not isinstance(raw_ckpt, dict):
+                raise TypeError(f"expected dict checkpoint, got {type(raw_ckpt).__name__}")
+            ckpt: dict[str, Any] = raw_ckpt
+        except Exception as exc:  # noqa: BLE001
+            reason = f"failed to load checkpoint {target_ckpt}: {exc}"
+            logger.warning(
+                "Camera %s: %s. Normality scoring disabled; rule-based detection remains active.",
+                cam.id,
+                reason,
+            )
+            return None, {
+                "calibrated": False,
+                "status": "uncalibrated_invalid",
+                "checkpoint_path": str(target_ckpt),
+                "reason": reason,
+            }
+
+        if "bank_state" not in ckpt:
+            reason = (
+                f"checkpoint {target_ckpt} does not contain a memory bank (head-only checkpoint)"
+            )
+            logger.warning(
+                "Camera %s: %s. Normality scoring disabled; rule-based detection remains active.",
+                cam.id,
+                reason,
+            )
+            return None, {
+                "calibrated": False,
+                "status": "uncalibrated_head_only",
+                "checkpoint_path": str(target_ckpt),
+                "reason": reason,
+            }
+
+        scorer, status = self._load_and_validate_scorer(target_ckpt, ckpt, cam.night_hours, cam.id)
+        if scorer is None:
+            return None, status
+
+        logger.info(
+            "Camera %s: loaded calibrated normality checkpoint %s "
+            "(global_bank=%d, tile_bank=%d, calibrator=%d)",
+            cam.id,
+            target_ckpt,
+            status["global_bank_size"],
+            status["tile_bank_size"],
+            status["calibrator_count"],
         )
-        if cam.normality_checkpoint and Path(cam.normality_checkpoint).exists():
-            scorer.load_checkpoint(cam.normality_checkpoint)
-        elif "bank_state" in self._head_ckpt:
-            assert self.normality_ckpt is not None
-            scorer.load_checkpoint(self.normality_ckpt)
-        return scorer
+        return scorer, status
 
     async def start_camera(
         self,
@@ -327,7 +541,7 @@ class WebRuntimeManager:
             config,
             rule_config=RuleConfig(loiter_dwell_seconds=max(1.0, dwell_seconds)),
         )
-        scorer = self._build_scorer(config)
+        scorer, normality_status = self._build_scorer(config)
 
         is_review = mode == "review"
         agent = WebCameraAgent(
@@ -344,7 +558,13 @@ class WebRuntimeManager:
         )
         await self.coordinator.register_camera(config)
         task = asyncio.create_task(agent.start())
-        session = CameraSession(config=config, agent=agent, task=task, mode=mode)
+        session = CameraSession(
+            config=config,
+            agent=agent,
+            task=task,
+            mode=mode,
+            normality_status=normality_status,
+        )
         self.sessions[config.id] = session
         await self._broadcast({"type": "camera_added", "camera": self._serialize_session(session)})
         return session
@@ -415,16 +635,70 @@ class WebRuntimeManager:
             "frames_processed": session.agent.frames_processed,
             "people_count": session.agent.last_people_count,
             "normality_score": session.agent.last_normality_score,
+            "normality_calibrated": bool(session.normality_status.get("calibrated", False)),
+            "normality_status": session.normality_status.get("status", "not_configured"),
+            "normality_details": dict(session.normality_status),
             "is_anomaly": session.agent.last_is_anomaly,
             "running": session.agent.is_running,
         }
 
     def snapshot(self) -> dict[str, Any]:
         """Return full dashboard state for GET /api/state."""
+        cameras = [self._serialize_session(s) for s in self.sessions.values()]
+        total_cameras = len(cameras)
+        calibrated_count = sum(1 for c in cameras if c["normality_calibrated"])
+        default_status = dict(self._default_normality_status)
+
+        if total_cameras == 0:
+            top_calibrated = bool(default_status.get("calibrated", False))
+            top_status = str(default_status.get("status", "not_configured"))
+            top_details: dict[str, Any] = {
+                **default_status,
+                "calibrated_camera_count": 0,
+                "total_camera_count": 0,
+            }
+        elif calibrated_count == total_cameras:
+            top_calibrated = True
+            top_status = "calibrated"
+            top_details = {
+                "calibrated": True,
+                "status": "calibrated",
+                "calibrated_camera_count": calibrated_count,
+                "total_camera_count": total_cameras,
+                "default_normality_status": default_status.get("status", "not_configured"),
+                "reason": None,
+            }
+        elif calibrated_count > 0:
+            top_calibrated = True
+            top_status = "partially_calibrated"
+            top_details = {
+                "calibrated": True,
+                "status": "partially_calibrated",
+                "calibrated_camera_count": calibrated_count,
+                "total_camera_count": total_cameras,
+                "default_normality_status": default_status.get("status", "not_configured"),
+                "reason": (
+                    f"{calibrated_count}/{total_cameras} active camera(s) have valid "
+                    "calibrated normality checkpoints"
+                ),
+            }
+        else:
+            top_calibrated = False
+            top_status = str(default_status.get("status", "not_configured"))
+            top_details = {
+                **default_status,
+                "calibrated": False,
+                "calibrated_camera_count": 0,
+                "total_camera_count": total_cameras,
+            }
+
         return {
-            "contrastive_head_loaded": self.normality_ckpt is not None,
+            "contrastive_head_loaded": self._head_ckpt is not None,
             "contrastive_head_path": str(self.normality_ckpt) if self.normality_ckpt else None,
-            "cameras": [self._serialize_session(s) for s in self.sessions.values()],
+            "normality_calibrated": top_calibrated,
+            "normality_status": top_status,
+            "normality_details": top_details,
+            "cameras": cameras,
             "incidents": list(reversed(list(self.incidents.values()))),
             "events": [
                 e for e in self.events if e.get("event_type") != EventType.PERSON_DETECTED.value
