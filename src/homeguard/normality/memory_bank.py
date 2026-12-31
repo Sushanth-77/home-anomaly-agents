@@ -12,6 +12,7 @@ Design rationale:
 
 from __future__ import annotations
 
+import copy
 import math
 from bisect import bisect_left
 from dataclasses import dataclass
@@ -21,10 +22,11 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
 
 from homeguard.core.config import NightHours
-from homeguard.normality.contrastive import ContrastiveHead, FrameEncoder
+from homeguard.normality.contrastive import FrameEncoder
 
 
 @dataclass(frozen=True)
@@ -160,7 +162,7 @@ class NormalityScorer:
     def __init__(
         self,
         encoder: FrameEncoder,
-        head: ContrastiveHead,
+        head: nn.Module,
         memory_bank: TimeConditionedMemoryBank,
         calibrator: ScoreCalibrator | None = None,
         night_hours: NightHours | None = None,
@@ -171,7 +173,7 @@ class NormalityScorer:
         if not 0.0 <= tile_weight <= 1.0:
             raise ValueError(f"tile_weight must be in [0, 1], got {tile_weight}")
         self._encoder = encoder
-        self._head = head.eval()
+        self._head: Any = head.eval()
         self._bank = memory_bank
         self._tile_bank = TimeConditionedMemoryBank(
             max_per_bucket=memory_bank._max_per_bucket * 4,
@@ -449,14 +451,54 @@ class NormalityScorer:
         else:
             parsed_meta = {}
 
-        self._head.load_state_dict(ckpt["head_state"])
-        self._head.eval()
-        self._bank = TimeConditionedMemoryBank.from_state_dict(ckpt["bank_state"])
+        # Prevent cross-backbone loading (e.g., loading a DINOv2 checkpoint into a
+        # MobileNet scorer) while keeping legacy checkpoints without encoder_type valid.
+        ckpt_encoder_type = parsed_meta.get("encoder_type")
+        if ckpt_encoder_type == "dinov2" and not getattr(self, "_expects_dinov2", False):
+            raise ValueError(
+                "incompatible checkpoint: checkpoint uses encoder_type='dinov2' and cannot "
+                "be loaded into a MobileNet/contrastive NormalityScorer"
+            )
+        ckpt_in_dim = ckpt.get("in_dim")
+        if ckpt_in_dim is not None and int(ckpt_in_dim) != self._encoder.embedding_dim:
+            raise ValueError(
+                f"incompatible checkpoint embedding dimension: checkpoint has "
+                f"in_dim={ckpt_in_dim}, but encoder outputs {self._encoder.embedding_dim}"
+            )
+
+        # Load and validate everything into temporary objects before mutating self.
+        for required_key in ("head_state", "bank_state", "calibrator", "threshold"):
+            if required_key not in ckpt:
+                raise ValueError(f"invalid checkpoint: missing required key {required_key!r}")
+
+        new_head = copy.deepcopy(self._head)
+        new_head.load_state_dict(ckpt["head_state"])
+        new_head.eval()
+
+        new_bank = TimeConditionedMemoryBank.from_state_dict(ckpt["bank_state"])
+
         if "tile_bank_state" in ckpt:
-            self._tile_bank = TimeConditionedMemoryBank.from_state_dict(ckpt["tile_bank_state"])
-            self._tile_weight = float(ckpt.get("tile_weight", self._tile_weight))
+            new_tile_bank = TimeConditionedMemoryBank.from_state_dict(ckpt["tile_bank_state"])
+            new_tile_weight = float(ckpt.get("tile_weight", self._tile_weight))
         else:
-            self._tile_weight = 0.0
-        self._calibrator = ScoreCalibrator(ckpt["calibrator"])
-        self._threshold = float(ckpt["threshold"])
+            new_tile_bank = TimeConditionedMemoryBank(
+                max_per_bucket=new_bank._max_per_bucket * 4,
+                use_time_conditioning=new_bank._use_time_conditioning,
+            )
+            new_tile_weight = 0.0
+
+        if not 0.0 <= new_tile_weight <= 1.0:
+            raise ValueError(f"tile_weight must be in [0, 1], got {new_tile_weight}")
+
+        new_calibrator = ScoreCalibrator(ckpt["calibrator"])
+        new_threshold = float(ckpt["threshold"])
+        if not math.isfinite(new_threshold):
+            raise ValueError(f"threshold must be finite, got {new_threshold!r}")
+
+        self._head = new_head
+        self._bank = new_bank
+        self._tile_bank = new_tile_bank
+        self._tile_weight = new_tile_weight
+        self._calibrator = new_calibrator
+        self._threshold = new_threshold
         self._metadata = parsed_meta

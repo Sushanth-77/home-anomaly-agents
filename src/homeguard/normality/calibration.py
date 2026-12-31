@@ -157,6 +157,8 @@ class CalibrationDiagnostics:
     tile_bank_valid: bool
     calibrator_valid: bool
     is_valid: bool
+    encoder: str = "mobilenet"
+    device: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable dict representation."""
@@ -182,6 +184,8 @@ def compute_calibration_diagnostics(
     raw_distances: Sequence[float],
     calibrated_scores: Sequence[float],
     threshold: float,
+    encoder: str = "mobilenet",
+    device: str | None = None,
 ) -> CalibrationDiagnostics:
     """Compute distribution statistics and validity flags for a calibration run."""
     raw_arr = np.asarray(raw_distances, dtype=np.float64)
@@ -235,4 +239,6 @@ def compute_calibration_diagnostics(
         tile_bank_valid=tile_bank_valid,
         calibrator_valid=calibrator_valid,
         is_valid=is_valid,
+        encoder=encoder,
+        device=device,
     )

@@ -15,6 +15,7 @@ import torch
 from homeguard.core.config import CameraConfig
 from homeguard.normality import (
     ContrastiveHead,
+    DINOv2Encoder,
     FrameEncoder,
     NormalityScorer,
     ScoreCalibrator,
@@ -719,3 +720,441 @@ class TestWebManagerInferenceSafety:
             assert status_ok["status"] == "calibrated"
         finally:
             await manager.shutdown()
+
+
+class TestDINOv2CalibrationCLI:
+    @staticmethod
+    def _write_dummy_video(path: Path, color: tuple[int, int, int], num_frames: int = 12) -> None:
+        import cv2  # noqa: PLC0415
+
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # type: ignore[attr-defined]
+        writer = cv2.VideoWriter(str(path), fourcc, 6.0, (64, 64))
+        assert writer.isOpened()
+        frame = np.full((64, 64, 3), color, dtype=np.uint8)
+        try:
+            for _ in range(num_frames):
+                writer.write(frame)
+        finally:
+            writer.release()
+
+    @staticmethod
+    def _make_mock_dinov2_encoder() -> DINOv2Encoder:
+        import torch.nn as nn  # noqa: PLC0415
+
+        from homeguard.normality.dinov2 import DINOV2_EMBEDDING_DIM, DINOv2Encoder  # noqa: PLC0415
+
+        class _ColorStub(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                means = x.mean(dim=(2, 3))
+                out = torch.zeros(
+                    (x.shape[0], DINOV2_EMBEDDING_DIM), dtype=torch.float32, device=x.device
+                )
+                out[:, :3] = means
+                out[:, 3] = 1.0
+                return out
+
+        return DINOv2Encoder(device="cpu", input_size=224, backbone=_ColorStub())
+
+    def test_default_encoder_and_tile_weights(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sys  # noqa: PLC0415
+
+        sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+        from calibrate_camera import _parse_args, _resolve_tile_weight  # noqa: PLC0415
+
+        monkeypatch.setattr(sys, "argv", ["calibrate_camera.py", "--domain", "test_cam"])
+        args = _parse_args()
+        assert args.encoder == "mobilenet"
+        assert args.tile_weight is None
+        assert _resolve_tile_weight("mobilenet", None) == 0.5
+        assert _resolve_tile_weight("dinov2", None) == 0.0
+        assert _resolve_tile_weight("dinov2", 0.25) == 0.25
+
+        with pytest.raises(ValueError, match=r"\[0, 1\]"):
+            _resolve_tile_weight("dinov2", -0.1)
+        with pytest.raises(ValueError, match=r"\[0, 1\]"):
+            _resolve_tile_weight("mobilenet", 1.5)
+
+    def test_dinov2_rejects_head_ckpt_and_allow_random_head(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import sys  # noqa: PLC0415
+
+        sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+        from calibrate_camera import _parse_args, calibrate  # noqa: PLC0415
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "calibrate_camera.py",
+                "--encoder",
+                "dinov2",
+                "--domain",
+                "d1",
+                "--head-ckpt",
+                str(tmp_path / "head.pt"),
+            ],
+        )
+        with pytest.raises(ValueError, match="--head-ckpt is only valid"):
+            calibrate(_parse_args())
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "calibrate_camera.py",
+                "--encoder",
+                "dinov2",
+                "--domain",
+                "d1",
+                "--allow-random-head",
+            ],
+        )
+        with pytest.raises(ValueError, match="--allow-random-head"):
+            calibrate(_parse_args())
+
+        # MobileNet still requires --head-ckpt unless --allow-random-head is set.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["calibrate_camera.py", "--encoder", "mobilenet", "--domain", "m1"],
+        )
+        with pytest.raises(ValueError, match="--head-ckpt is required"):
+            calibrate(_parse_args())
+
+    def test_mocked_dinov2_calibration_roundtrip_and_diagnostics(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import json  # noqa: PLC0415
+        import sys  # noqa: PLC0415
+
+        sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+        from calibrate_camera import _parse_args, calibrate  # noqa: PLC0415
+        from homeguard.normality import DINOv2AppearanceScorer  # noqa: PLC0415
+        from homeguard.normality.dinov2 import DINOV2_COMMIT_SHA, DINOV2_MODEL_NAME  # noqa: PLC0415
+
+        vid_dir = tmp_path / "avenue" / "training_videos"
+        vid_dir.mkdir(parents=True)
+        for i in range(4):
+            self._write_dummy_video(vid_dir / f"v_{i:02d}.mp4", (30 + i * 5, 30, 30))
+
+        out_ckpt = tmp_path / "out" / "avenue_dinov2.pt"
+        out_diag = tmp_path / "out" / "avenue_dinov2.diagnostics.json"
+        mock_encoder = self._make_mock_dinov2_encoder()
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "calibrate_camera.py",
+                "--encoder",
+                "dinov2",
+                "--domain",
+                "avenue_dinov2",
+                "--dataset",
+                "avenue",
+                "--video-dir",
+                str(vid_dir),
+                "--stride",
+                "6",
+                "--max-frames-per-video",
+                "2",
+                "--seed",
+                "42",
+                "--output",
+                str(out_ckpt),
+                "--diagnostics-output",
+                str(out_diag),
+            ],
+        )
+
+        with patch("calibrate_camera.DINOv2Encoder", return_value=mock_encoder) as mock_cls:
+            saved_path = calibrate(_parse_args())
+
+        mock_cls.assert_called_once_with(device="cpu", input_size=518, interpolation="INTER_CUBIC")
+        assert saved_path == out_ckpt
+        assert out_ckpt.is_file()
+        assert out_diag.is_file()
+
+        diag = json.loads(out_diag.read_text(encoding="utf-8"))
+        assert diag["encoder"] == "dinov2"
+        assert diag["device"] == "cpu"
+        assert diag["domain"] == "avenue_dinov2"
+        assert diag["dataset"] == "avenue"
+        assert diag["seed"] == 42
+        assert diag["tile_weight"] == 0.0
+        assert diag["tile_bank_size"] == 0
+        assert diag["global_bank_size"] > 0
+        assert diag["is_valid"] is True
+        assert set(diag["memory_videos"]).isdisjoint(set(diag["calibration_videos"]))
+
+        # Verify strict DINOv2AppearanceScorer loader accepts the generated checkpoint.
+        raw_ckpt = torch.load(out_ckpt, map_location="cpu", weights_only=False)
+        meta = raw_ckpt["metadata"]
+        assert meta["encoder_type"] == "dinov2"
+        assert meta["model_name"] == DINOV2_MODEL_NAME
+        assert meta["commit_sha"] == DINOV2_COMMIT_SHA
+        assert meta["embedding_dim"] == 384
+
+        restored = DINOv2AppearanceScorer.from_checkpoint(out_ckpt, encoder=mock_encoder)
+        assert restored.is_calibrated
+        assert restored.tile_weight == 0.0
+
+    def test_dinov2_calibration_failure_does_not_save_checkpoint(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import sys  # noqa: PLC0415
+
+        sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+        from calibrate_camera import _parse_args, calibrate  # noqa: PLC0415
+
+        vid_dir = tmp_path / "custom"
+        vid_dir.mkdir(parents=True)
+        self._write_dummy_video(vid_dir / "v1.mp4", (20, 20, 20))
+        self._write_dummy_video(vid_dir / "v2.mp4", (25, 25, 25))
+
+        out_ckpt = tmp_path / "should_not_exist.pt"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "calibrate_camera.py",
+                "--encoder",
+                "dinov2",
+                "--domain",
+                "fail_test",
+                "--video-dir",
+                str(vid_dir),
+                "--output",
+                str(out_ckpt),
+            ],
+        )
+
+        with (
+            patch(
+                "calibrate_camera.DINOv2Encoder",
+                side_effect=RuntimeError("hub rate limit"),
+            ),
+            pytest.raises(RuntimeError, match="hub rate limit"),
+        ):
+            calibrate(_parse_args())
+
+        assert not out_ckpt.exists()
+
+    def test_mobilenet_calibration_cli_remains_compatible(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import json  # noqa: PLC0415
+        import sys  # noqa: PLC0415
+
+        sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+        from calibrate_camera import _parse_args, calibrate  # noqa: PLC0415
+
+        vid_dir = tmp_path / "mobilenet_vids"
+        vid_dir.mkdir(parents=True)
+        self._write_dummy_video(vid_dir / "v1.mp4", (20, 20, 20))
+        self._write_dummy_video(vid_dir / "v2.mp4", (30, 30, 30))
+
+        head = ContrastiveHead(in_dim=8, hidden_dim=16, out_dim=8)
+        head_path = tmp_path / "head.pt"
+        torch.save(
+            {"head_state": head.state_dict(), "in_dim": 8, "hidden_dim": 16, "out_dim": 8},
+            head_path,
+        )
+
+        out_ckpt = tmp_path / "mobilenet_cal.pt"
+        out_diag = tmp_path / "mobilenet_cal.diagnostics.json"
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "calibrate_camera.py",
+                "--domain",
+                "mobilenet_cam",
+                "--video-dir",
+                str(vid_dir),
+                "--head-ckpt",
+                str(head_path),
+                "--stride",
+                "6",
+                "--max-frames-per-video",
+                "2",
+                "--output",
+                str(out_ckpt),
+                "--diagnostics-output",
+                str(out_diag),
+            ],
+        )
+
+        with patch("calibrate_camera.TorchvisionEncoder", return_value=_MeanEncoder()):
+            saved_path = calibrate(_parse_args())
+
+        assert saved_path == out_ckpt
+        assert out_ckpt.is_file()
+        diag = json.loads(out_diag.read_text(encoding="utf-8"))
+        assert diag["encoder"] == "mobilenet"
+        assert diag["tile_weight"] == 0.5
+        assert diag["is_valid"] is True
+
+        raw_ckpt = torch.load(out_ckpt, map_location="cpu", weights_only=False)
+        assert raw_ckpt["metadata"]["head_initialized"] == "checkpoint"
+
+    def test_device_resolution_auto_cpu_and_cuda(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sys  # noqa: PLC0415
+
+        sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+        from calibrate_camera import _parse_args, _resolve_device  # noqa: PLC0415
+
+        monkeypatch.setattr(sys, "argv", ["calibrate_camera.py", "--domain", "d1"])
+        assert _parse_args().device == "auto"
+
+        # auto -> cpu when CUDA unavailable
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        assert _resolve_device("auto") == "cpu"
+        assert _resolve_device("cpu") == "cpu"
+        with pytest.raises(RuntimeError, match="CUDA is not available"):
+            _resolve_device("cuda")
+
+        # auto -> cuda when CUDA available (mocked)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        assert _resolve_device("auto") == "cuda"
+        assert _resolve_device("cuda") == "cuda"
+        assert _resolve_device("cpu") == "cpu"
+
+    def test_dinov2_calibration_passes_mocked_cuda_device(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import json  # noqa: PLC0415
+        import sys  # noqa: PLC0415
+
+        sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+        from calibrate_camera import _parse_args, calibrate  # noqa: PLC0415
+
+        vid_dir = tmp_path / "cuda_vids"
+        vid_dir.mkdir(parents=True)
+        self._write_dummy_video(vid_dir / "v1.mp4", (20, 20, 20))
+        self._write_dummy_video(vid_dir / "v2.mp4", (30, 30, 30))
+
+        out_ckpt = tmp_path / "cuda_dinov2.pt"
+        out_diag = tmp_path / "cuda_dinov2.diagnostics.json"
+        mock_encoder = self._make_mock_dinov2_encoder()
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "calibrate_camera.py",
+                "--encoder",
+                "dinov2",
+                "--device",
+                "auto",
+                "--domain",
+                "cuda_cam",
+                "--video-dir",
+                str(vid_dir),
+                "--stride",
+                "6",
+                "--max-frames-per-video",
+                "2",
+                "--output",
+                str(out_ckpt),
+                "--diagnostics-output",
+                str(out_diag),
+            ],
+        )
+
+        with patch("calibrate_camera.DINOv2Encoder", return_value=mock_encoder) as mock_cls:
+            calibrate(_parse_args())
+
+        mock_cls.assert_called_once_with(device="cuda", input_size=518, interpolation="INTER_CUBIC")
+        diag = json.loads(out_diag.read_text(encoding="utf-8"))
+        assert diag["device"] == "cuda"
+        raw_ckpt = torch.load(out_ckpt, map_location="cpu", weights_only=False)
+        assert raw_ckpt["metadata"]["calibration_config"]["device"] == "cuda"
+
+    def test_dinov2_cli_accepts_v51_preprocessing_and_mobilenet_rejects_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import sys  # noqa: PLC0415
+
+        sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+        from calibrate_camera import _parse_args, calibrate  # noqa: PLC0415
+
+        vid_dir = tmp_path / "v51_vids"
+        vid_dir.mkdir(parents=True)
+        self._write_dummy_video(vid_dir / "v1.mp4", (20, 20, 20))
+        self._write_dummy_video(vid_dir / "v2.mp4", (30, 30, 30))
+
+        out_ckpt = tmp_path / "v51_dinov2.pt"
+        mock_encoder = self._make_mock_dinov2_encoder()
+        mock_encoder._interpolation = "INTER_LINEAR"  # noqa: SLF001
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "calibrate_camera.py",
+                "--encoder",
+                "dinov2",
+                "--device",
+                "cpu",
+                "--input-size",
+                "224",
+                "--interpolation",
+                "INTER_LINEAR",
+                "--domain",
+                "v51_cam",
+                "--video-dir",
+                str(vid_dir),
+                "--stride",
+                "6",
+                "--max-frames-per-video",
+                "2",
+                "--output",
+                str(out_ckpt),
+            ],
+        )
+        with patch("calibrate_camera.DINOv2Encoder", return_value=mock_encoder) as mock_cls:
+            calibrate(_parse_args())
+
+        mock_cls.assert_called_once_with(device="cpu", input_size=224, interpolation="INTER_LINEAR")
+        raw_ckpt = torch.load(out_ckpt, map_location="cpu", weights_only=False)
+        assert raw_ckpt["metadata"]["input_size"] == 224
+        assert raw_ckpt["metadata"]["preprocessing"]["interpolation"] == "INTER_LINEAR"
+        assert raw_ckpt["metadata"]["calibration_config"]["input_size"] == 224
+        assert raw_ckpt["metadata"]["calibration_config"]["interpolation"] == "INTER_LINEAR"
+
+        # MobileNet rejects DINOv2-only preprocessing flags.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "calibrate_camera.py",
+                "--encoder",
+                "mobilenet",
+                "--domain",
+                "m1",
+                "--input-size",
+                "224",
+            ],
+        )
+        with pytest.raises(ValueError, match="--input-size is only supported"):
+            calibrate(_parse_args())
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "calibrate_camera.py",
+                "--encoder",
+                "mobilenet",
+                "--domain",
+                "m1",
+                "--interpolation",
+                "INTER_LINEAR",
+            ],
+        )
+        with pytest.raises(ValueError, match="--interpolation is only supported"):
+            calibrate(_parse_args())

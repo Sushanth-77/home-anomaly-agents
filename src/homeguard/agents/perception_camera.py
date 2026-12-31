@@ -127,17 +127,25 @@ class PerceptionCameraAgent(CameraAgent):
                     bbox=hit_bbox,
                 )
 
-        if self._normality_scorer is not None and tracks:
+        if self._normality_scorer is not None:
             now = self._clock.now()
-            result = await loop.run_in_executor(
-                None, self._normality_scorer.score_frame, frame.image, now
-            )
-            self.last_normality_result = result
-            if result.is_anomaly:
-                await self.publish_anomaly_event(
-                    event_type=EventType.NORMALITY_ANOMALY,
-                    score=result.calibrated_score,
+            try:
+                result = await loop.run_in_executor(
+                    None, self._normality_scorer.score_frame, frame.image, now
                 )
+            except Exception:
+                self._log.exception(
+                    "normality scoring failed camera_id=%r frame_index=%d",
+                    frame.camera_id,
+                    frame.frame_index,
+                )
+            else:
+                self.last_normality_result = result
+                if result.is_anomaly:
+                    await self.publish_anomaly_event(
+                        event_type=EventType.NORMALITY_ANOMALY,
+                        score=result.calibrated_score,
+                    )
 
         if tracks:
             self._log.debug(

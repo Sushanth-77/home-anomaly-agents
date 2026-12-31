@@ -62,10 +62,13 @@ from homeguard.core.schemas import (
     IncidentState,
 )
 from homeguard.normality import (
+    DINOv2AppearanceScorer,
+    DINOv2Encoder,
     NormalityScorer,
     TimeConditionedMemoryBank,
     TorchvisionEncoder,
     head_from_checkpoint,
+    inspect_dinov2_checkpoint_config,
 )
 from homeguard.perception import PerceptionPipeline
 from homeguard.rules import BehaviorRuleEngine
@@ -246,6 +249,40 @@ def _build_normality_scorer(
     if not ckpt_path.exists():
         logger.warning("Normality checkpoint not found for %s: %s", cam.id, ckpt_path)
         return None
+
+    if cam.normality_encoder == "dinov2":
+        try:
+            ckpt_cfg = inspect_dinov2_checkpoint_config(ckpt_path)
+            dino_encoder = DINOv2Encoder(
+                device="cpu",
+                input_size=ckpt_cfg["input_size"],
+                interpolation=ckpt_cfg["interpolation"],
+            )
+            dino_scorer = DINOv2AppearanceScorer.from_checkpoint(
+                ckpt_path,
+                encoder=dino_encoder,
+                night_hours=cam.night_hours,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to load DINOv2 normality scorer %s for %s (%s). "
+                "Normality scoring disabled; rule-based detection remains active.",
+                ckpt_path,
+                cam.id,
+                exc,
+            )
+            return None
+        if not dino_scorer.is_calibrated:
+            logger.warning(
+                "DINOv2 checkpoint %s for %s is invalid (%s). Normality scoring disabled; "
+                "rule-based detection remains active.",
+                ckpt_path,
+                cam.id,
+                dino_scorer.calibration_status.get("reason"),
+            )
+            return None
+        logger.info("Loaded calibrated DINOv2 checkpoint for %s from %s", cam.id, ckpt_path)
+        return dino_scorer
 
     try:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)

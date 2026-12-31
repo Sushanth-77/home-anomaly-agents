@@ -50,6 +50,8 @@ from homeguard.normality import (
     KNOWN_DATASETS,
     CalibrationDiagnostics,
     ContrastiveHead,
+    DINOv2AppearanceScorer,
+    DINOv2Encoder,
     NormalityScorer,
     TimeConditionedMemoryBank,
     TorchvisionEncoder,
@@ -58,6 +60,18 @@ from homeguard.normality import (
     split_videos,
     validate_single_domain,
 )
+from homeguard.normality.dinov2 import (
+    DINOV2_INPUT_SIZE,
+    DINOV2_INTERPOLATION,
+    SUPPORTED_INTERPOLATIONS,
+)
+
+SUPPORTED_ENCODERS: tuple[str, ...] = ("mobilenet", "dinov2")
+SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
+DEFAULT_TILE_WEIGHTS: dict[str, float] = {
+    "mobilenet": 0.5,
+    "dinov2": 0.0,
+}
 
 # Neutral monotonic reference timestamp used when time conditioning is disabled.
 _NEUTRAL_TS = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
@@ -148,6 +162,9 @@ def _print_split_summary(
 
 def _print_diagnostics(diag: CalibrationDiagnostics) -> None:
     print("\n=== Calibration Diagnostics ===")
+    print(f"Encoder:                 {diag.encoder}")
+    if diag.device is not None:
+        print(f"Device:                  {diag.device}")
     print(f"Domain:                  {diag.domain}")
     print(f"Dataset:                 {diag.dataset or 'unspecified'}")
     print(f"Time conditioning:       {diag.time_conditioning_enabled}")
@@ -237,16 +254,67 @@ def _load_contrastive_head(
     return head, "checkpoint"
 
 
+def _resolve_device(device_arg: str) -> str:
+    """Resolve ``auto`` / ``cpu`` / ``cuda`` into a concrete device string."""
+    if device_arg == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if device_arg == "cpu":
+        return "cpu"
+    if device_arg == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "CUDA device requested via --device cuda, but CUDA is not available."
+            )
+        return "cuda"
+    raise ValueError(f"Unsupported device {device_arg!r}; expected one of {SUPPORTED_DEVICES}")
+
+
+def _resolve_tile_weight(encoder: str, tile_weight: float | None) -> float:
+    """Resolve and validate the effective tile weight for the selected encoder."""
+    resolved = DEFAULT_TILE_WEIGHTS[encoder] if tile_weight is None else float(tile_weight)
+    if not 0.0 <= resolved <= 1.0:
+        raise ValueError(f"tile_weight must be in [0, 1], got {resolved}")
+    return resolved
+
+
+def _validate_encoder_args(args: argparse.Namespace) -> None:
+    """Validate encoder-specific CLI arguments and reject incompatible combinations."""
+    encoder = str(args.encoder)
+    if encoder not in SUPPORTED_ENCODERS:
+        raise ValueError(f"Unsupported encoder {encoder!r}; expected one of {SUPPORTED_ENCODERS}")
+
+    if encoder == "dinov2":
+        if args.head_ckpt is not None:
+            raise ValueError(
+                "--head-ckpt is only valid with --encoder mobilenet; "
+                "DINOv2 uses frozen pretrained CLS features without a contrastive head."
+            )
+        if args.allow_random_head:
+            raise ValueError(
+                "--allow-random-head is a MobileNet-only debugging option and cannot be used "
+                "with --encoder dinov2."
+            )
+    else:
+        if args.input_size is not None:
+            raise ValueError("--input-size is only supported with --encoder dinov2.")
+        if args.interpolation is not None:
+            raise ValueError("--interpolation is only supported with --encoder dinov2.")
+        if args.head_ckpt is None and not args.allow_random_head:
+            raise ValueError(
+                "--head-ckpt is required for calibration. Supply a trained contrastive head "
+                "checkpoint, or pass --allow-random-head explicitly for debugging only."
+            )
+
+
 def calibrate(args: argparse.Namespace) -> Path:
     domain = args.domain or args.camera_id
     if not domain:
         raise ValueError("Provide --domain (or --camera-id for per-camera calibration).")
 
-    if args.head_ckpt is None and not args.allow_random_head:
-        raise ValueError(
-            "--head-ckpt is required for calibration. Supply a trained contrastive head "
-            "checkpoint, or pass --allow-random-head explicitly for debugging only."
-        )
+    _validate_encoder_args(args)
+    encoder_name = str(args.encoder)
+    resolved_device = _resolve_device(str(args.device))
+    tile_weight = _resolve_tile_weight(encoder_name, args.tile_weight)
 
     night_hours = NightHours(start="22:00", end="06:00")
     if args.camera_id and args.cameras.exists():
@@ -333,25 +401,44 @@ def calibrate(args: argparse.Namespace) -> Path:
     if not cal_frames:
         raise ValueError("No frames extracted from calibration videos.")
 
-    encoder = TorchvisionEncoder(pretrained=True)
-    head, head_initialized = _load_contrastive_head(
-        args.head_ckpt,
-        expected_in_dim=encoder.embedding_dim,
-        allow_random_head=bool(args.allow_random_head),
-    )
-
     bank = TimeConditionedMemoryBank(
         max_per_bucket=args.max_per_bucket,
         use_time_conditioning=use_time_conditioning,
     )
-    scorer = NormalityScorer(
-        encoder=encoder,
-        head=head,
-        memory_bank=bank,
-        night_hours=night_hours,
-        anomaly_threshold=args.threshold,
-        tile_weight=args.tile_weight,
-    )
+    scorer: NormalityScorer
+    head_initialized: str | None = None
+    if encoder_name == "dinov2":
+        input_size = DINOV2_INPUT_SIZE if args.input_size is None else int(args.input_size)
+        interpolation = (
+            DINOV2_INTERPOLATION if args.interpolation is None else str(args.interpolation)
+        )
+        dino_encoder = DINOv2Encoder(
+            device=resolved_device,
+            input_size=input_size,
+            interpolation=interpolation,
+        )
+        scorer = DINOv2AppearanceScorer(
+            encoder=dino_encoder,
+            memory_bank=bank,
+            night_hours=night_hours,
+            anomaly_threshold=args.threshold,
+            tile_weight=tile_weight,
+        )
+    else:
+        encoder = TorchvisionEncoder(pretrained=True)
+        head, head_initialized = _load_contrastive_head(
+            args.head_ckpt,
+            expected_in_dim=encoder.embedding_dim,
+            allow_random_head=bool(args.allow_random_head),
+        )
+        scorer = NormalityScorer(
+            encoder=encoder,
+            head=head,
+            memory_bank=bank,
+            night_hours=night_hours,
+            anomaly_threshold=args.threshold,
+            tile_weight=tile_weight,
+        )
 
     raw_distances, calibrated_scores = scorer.fit_memory_and_calibrator(mem_frames, cal_frames)
 
@@ -373,30 +460,50 @@ def calibrate(args: argparse.Namespace) -> Path:
         raw_distances=raw_distances,
         calibrated_scores=calibrated_scores,
         threshold=scorer.threshold,
+        encoder=encoder_name,
+        device=resolved_device,
     )
     _print_diagnostics(diagnostics)
 
     out_path = args.output or (
         Path(__file__).parent.parent / "models" / "normality" / f"{domain}.pt"
     )
-    metadata = {
-        "domain": domain,
-        "dataset": dataset_name,
-        "head_checkpoint": str(args.head_ckpt) if args.head_ckpt else None,
-        "head_initialized": head_initialized,
-        "calibration_config": {
-            "seed": args.seed,
-            "calibration_fraction": calibration_fraction,
-            "stride": args.stride,
-            "max_frames_per_video": args.max_frames_per_video,
-            "max_per_bucket": args.max_per_bucket,
-            "tile_weight": args.tile_weight,
-            "threshold": args.threshold,
-            "use_time_conditioning": use_time_conditioning,
-            "allow_mixed_domains": bool(args.allow_mixed_domains),
-        },
-        "diagnostics": diagnostics.to_dict(),
+    calibration_config = {
+        "encoder": encoder_name,
+        "device": resolved_device,
+        "seed": args.seed,
+        "calibration_fraction": calibration_fraction,
+        "stride": args.stride,
+        "max_frames_per_video": args.max_frames_per_video,
+        "max_per_bucket": args.max_per_bucket,
+        "tile_weight": tile_weight,
+        "threshold": args.threshold,
+        "use_time_conditioning": use_time_conditioning,
+        "allow_mixed_domains": bool(args.allow_mixed_domains),
     }
+    if encoder_name == "dinov2":
+        calibration_config["input_size"] = (
+            DINOV2_INPUT_SIZE if args.input_size is None else int(args.input_size)
+        )
+        calibration_config["interpolation"] = (
+            DINOV2_INTERPOLATION if args.interpolation is None else str(args.interpolation)
+        )
+        # DINOv2AppearanceScorer.save() populates and protects canonical provenance fields.
+        metadata: dict[str, object] = {
+            "domain": domain,
+            "dataset": dataset_name,
+            "calibration_config": calibration_config,
+            "diagnostics": diagnostics.to_dict(),
+        }
+    else:
+        metadata = {
+            "domain": domain,
+            "dataset": dataset_name,
+            "head_checkpoint": str(args.head_ckpt) if args.head_ckpt else None,
+            "head_initialized": head_initialized,
+            "calibration_config": calibration_config,
+            "diagnostics": diagnostics.to_dict(),
+        }
 
     saved = scorer.save(out_path, metadata=metadata)
     diag_path = args.diagnostics_output or saved.with_suffix(".diagnostics.json")
@@ -434,6 +541,39 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="Public dataset name for metadata and single-domain verification.",
     )
+    parser.add_argument(
+        "--encoder",
+        type=str,
+        choices=list(SUPPORTED_ENCODERS),
+        default="mobilenet",
+        help="Feature encoder backbone (default: mobilenet; dinov2 uses frozen ViT-S/14 CLS).",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        choices=list(SUPPORTED_DEVICES),
+        default="auto",
+        help="Inference device for DINOv2 calibration: auto (CUDA if available), cpu, or cuda.",
+    )
+    parser.add_argument(
+        "--input-size",
+        type=int,
+        default=None,
+        help=(
+            f"DINOv2 square input resolution (dinov2 only; default: {DINOV2_INPUT_SIZE}, "
+            "use 224 for V5.1 reproduction)."
+        ),
+    )
+    parser.add_argument(
+        "--interpolation",
+        type=str,
+        choices=sorted(SUPPORTED_INTERPOLATIONS),
+        default=None,
+        help=(
+            f"DINOv2 resize interpolation mode (dinov2 only; default: {DINOV2_INTERPOLATION}, "
+            "use INTER_LINEAR for V5.1 reproduction)."
+        ),
+    )
     parser.add_argument("--videos", type=Path, nargs="*", default=[])
     parser.add_argument(
         "--video-dir",
@@ -447,12 +587,18 @@ def _parse_args() -> argparse.Namespace:
         "--head-ckpt",
         type=Path,
         default=None,
-        help="Path to trained contrastive_head.pt (required unless --allow-random-head is set).",
+        help=(
+            "Path to trained MobileNet contrastive_head.pt "
+            "(mobilenet only; required unless --allow-random-head is set)."
+        ),
     )
     parser.add_argument(
         "--allow-random-head",
         action="store_true",
-        help="Explicitly allow calibrating with a randomly initialised head (debugging only).",
+        help=(
+            "Explicitly allow calibrating with a randomly initialised MobileNet head "
+            "(mobilenet only, debugging only)."
+        ),
     )
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--diagnostics-output", type=Path, default=None)
@@ -478,7 +624,12 @@ def _parse_args() -> argparse.Namespace:
         help="Alias for --calibration-fraction (backward compatibility).",
     )
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--tile-weight", type=float, default=0.5)
+    parser.add_argument(
+        "--tile-weight",
+        type=float,
+        default=None,
+        help="Tile distance weight in [0, 1] (default: 0.5 for mobilenet, 0.0 for dinov2).",
+    )
     parser.add_argument("--threshold", type=float, default=0.95)
     parser.add_argument(
         "--enable-time-conditioning",

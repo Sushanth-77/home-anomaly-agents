@@ -21,10 +21,13 @@ from homeguard.core.clock import RealClock, SimulatedClock
 from homeguard.core.config import CameraConfig, CoordinatorConfig, Zone
 from homeguard.core.schemas import Envelope, EventType
 from homeguard.normality import (
+    DINOv2AppearanceScorer,
+    DINOv2Encoder,
     NormalityScorer,
     TimeConditionedMemoryBank,
     TorchvisionEncoder,
     head_from_checkpoint,
+    inspect_dinov2_checkpoint_config,
 )
 from homeguard.perception import IoUTracker, PerceptionPipeline, PersonDetector
 from homeguard.rules import BehaviorRuleEngine, RuleConfig
@@ -253,6 +256,7 @@ class WebRuntimeManager:
         self.incidents: dict[str, dict[str, Any]] = {}
         self._ws_queues: set[asyncio.Queue[dict[str, Any]]] = set()
         self._encoder: TorchvisionEncoder | None = None
+        self._dinov2_encoders: dict[tuple[int, str], DINOv2Encoder] = {}
         self._head_ckpt: dict[str, Any] | None = None
         self._default_normality_status: dict[str, Any] = {
             "calibrated": False,
@@ -409,6 +413,82 @@ class WebRuntimeManager:
         calibration distances) is never returned as operational.
         """
         cam_ckpt_path = Path(cam.normality_checkpoint) if cam.normality_checkpoint else None
+        if cam.normality_encoder == "dinov2":
+            if cam_ckpt_path is None or not cam_ckpt_path.exists():
+                reason = (
+                    f"configured DINOv2 normality_checkpoint not found: {cam_ckpt_path}"
+                    if cam_ckpt_path is not None
+                    else "no DINOv2 normality checkpoint configured"
+                )
+                logger.warning(
+                    "Camera %s: %s. Normality scoring disabled; rule-based detection remains "
+                    "active.",
+                    cam.id,
+                    reason,
+                )
+                return None, {
+                    "calibrated": False,
+                    "encoder_type": "dinov2",
+                    "normality_scoring_enabled": False,
+                    "status": (
+                        "uncalibrated_missing_checkpoint"
+                        if cam_ckpt_path is not None
+                        else "not_configured"
+                    ),
+                    "checkpoint_path": str(cam_ckpt_path) if cam_ckpt_path is not None else None,
+                    "reason": reason,
+                }
+            try:
+                ckpt_cfg = inspect_dinov2_checkpoint_config(cam_ckpt_path)
+                enc_key = (int(ckpt_cfg["input_size"]), str(ckpt_cfg["interpolation"]))
+                dino_encoder = self._dinov2_encoders.get(enc_key)
+                if dino_encoder is None:
+                    dino_encoder = DINOv2Encoder(
+                        device="cpu",
+                        input_size=enc_key[0],
+                        interpolation=enc_key[1],
+                    )
+                    self._dinov2_encoders[enc_key] = dino_encoder
+                dino_scorer = DINOv2AppearanceScorer.from_checkpoint(
+                    cam_ckpt_path,
+                    encoder=dino_encoder,
+                    night_hours=cam.night_hours,
+                )
+            except Exception as exc:  # noqa: BLE001
+                reason = f"failed to load DINOv2 normality scorer from {cam_ckpt_path}: {exc}"
+                logger.warning(
+                    "Camera %s: %s. Normality scoring disabled; rule-based detection remains "
+                    "active.",
+                    cam.id,
+                    reason,
+                )
+                return None, {
+                    "calibrated": False,
+                    "encoder_type": "dinov2",
+                    "normality_scoring_enabled": False,
+                    "status": "uncalibrated_invalid",
+                    "checkpoint_path": str(cam_ckpt_path),
+                    "reason": reason,
+                }
+            dino_status = dino_scorer.calibration_status
+            dino_status["encoder_type"] = "dinov2"
+            dino_status["checkpoint_path"] = str(cam_ckpt_path)
+            if not dino_scorer.is_calibrated:
+                dino_status["normality_scoring_enabled"] = False
+                dino_status["status"] = "uncalibrated_invalid"
+                logger.warning(
+                    "Camera %s: DINOv2 checkpoint %s is not valid (%s). "
+                    "Normality scoring disabled; rule-based detection remains active.",
+                    cam.id,
+                    cam_ckpt_path,
+                    dino_status.get("reason"),
+                )
+                return None, dino_status
+            dino_status["normality_scoring_enabled"] = True
+            dino_status["status"] = "calibrated"
+            logger.info("Camera %s: loaded calibrated DINOv2 checkpoint %s", cam.id, cam_ckpt_path)
+            return dino_scorer, dino_status
+
         target_ckpt: Path | None = None
         if cam_ckpt_path is not None:
             if cam_ckpt_path.exists():

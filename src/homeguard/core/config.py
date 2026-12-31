@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from datetime import time
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
@@ -161,6 +161,7 @@ class CameraConfig(BaseModel):
     lines: list[TripLine] = Field(default_factory=list)
     neighbors: list[Neighbor] = Field(default_factory=list)
     normality_checkpoint: str | None = None
+    normality_encoder: Literal["mobilenet", "dinov2"] = "mobilenet"
 
     @field_validator("id")
     @classmethod
